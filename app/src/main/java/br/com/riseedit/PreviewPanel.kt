@@ -5,11 +5,27 @@ package br.com.riseedit
 import android.view.LayoutInflater
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -26,15 +42,25 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.doOnPreDraw
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
-import br.com.riseedit.core.*
+import br.com.riseedit.core.Clip
+import br.com.riseedit.core.ColorAdjust
+import br.com.riseedit.core.MediaFault
+import br.com.riseedit.core.MotionSmoother
+import br.com.riseedit.core.Pose
+import br.com.riseedit.core.Stabilization
+import br.com.riseedit.core.StabilizeMethod
 import br.com.riseedit.core.TextLayer
+import br.com.riseedit.core.Timeline
+import br.com.riseedit.core.TransformKeyframe
 import br.com.riseedit.edit.FrameSampler
 import br.com.riseedit.edit.PreviewEditLayer
 import br.com.riseedit.edit.PreviewEditState
 import br.com.riseedit.edit.previewItems
 import br.com.riseedit.media.displayMessage
 import br.com.riseedit.preview.PreviewQuality
-import kotlin.math.*
+import kotlin.math.PI
+import kotlin.math.max
+import kotlin.math.min
 import kotlinx.coroutines.launch
 
 /**
@@ -214,7 +240,7 @@ fun PreviewPanel(
         } else if (state.previewFault !=
             null
         ) {
-            val tech = (state.previewFault as? br.com.riseedit.core.MediaFault.PreviewFailed)?.technical
+            val tech = (state.previewFault as? MediaFault.PreviewFailed)?.technical
             var open by androidx.compose.runtime.saveable.rememberSaveable {
                 androidx.compose.runtime.mutableStateOf(false)
             }
@@ -260,14 +286,13 @@ fun PreviewPanel(
                     key(previewPlayer) {
                         AndroidView(
                             factory = { context ->
-                                (
-                                    LayoutInflater.from(
-                                        context
-                                    ).inflate(
-                                        if (fast) R.layout.preview_player else R.layout.preview_player_faithful,
-                                        null
-                                    ) as PlayerView
-                                    ).apply {
+                                val layout = if (fast) {
+                                    R.layout.preview_player
+                                } else {
+                                    R.layout.preview_player_faithful
+                                }
+                                val view = LayoutInflater.from(context).inflate(layout, null)
+                                (view as PlayerView).apply {
                                     setEnableComposeSurfaceSyncWorkaround(true)
                                     player = previewPlayer
                                     setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
@@ -385,7 +410,18 @@ fun PreviewPanel(
                             Unit
                         }
                     }
-                    PreviewEditLayer(vm, state, edit, items, selectedId, fast, onSelect, textDraft?.id, onDraftTransform, pick)
+                    PreviewEditLayer(
+                        vm,
+                        state,
+                        edit,
+                        items,
+                        selectedId,
+                        fast,
+                        onSelect,
+                        textDraft?.id,
+                        onDraftTransform,
+                        pick
+                    )
                     // Vinheta tab open: draggable center on top of the edit layer, in video-frame coordinates.
                     if (br.com.riseedit.tools.ColorTools.vignetteCenter != null) {
                         Box(Modifier.requiredSize(videoWidth.dp, videoHeight.dp)) {
@@ -424,7 +460,9 @@ fun PreviewPanel(
             val generating = br.com.riseedit.editor.ProxyBus.state.collectAsState().value.active
             if (available || generating) {
                 br.com.riseedit.proxy.ProxyToggle(
-                    available, p.useProxies, generating,
+                    available,
+                    p.useProxies,
+                    generating,
                     Modifier.align(Alignment.BottomStart).padding(8.dp),
                     vm::useProxies
                 )

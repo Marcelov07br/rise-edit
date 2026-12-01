@@ -23,6 +23,7 @@ object Diagnostics {
     private const val TAG = "RiseEdit"
     const val CAPACITY = 1_000
     private val ring = LogRing(CAPACITY)
+    internal val performance = PerformanceMetrics()
     private var directory: File? = null
     private var installed = false
     private val stamp get() = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
@@ -115,6 +116,8 @@ object Diagnostics {
         )
         appendLine("Gerado em $stamp")
         appendLine("Aparelho: ${ColorDiagnostics.device()}")
+        appendLine("\n=== Desempenho (sessão atual) ===")
+        append(performance.report())
         val dir = directory ?: File(context.filesDir, "diagnostics")
         dir.listFiles { f ->
             f.name.startsWith("crash-")

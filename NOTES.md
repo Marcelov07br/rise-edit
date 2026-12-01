@@ -1,5 +1,21 @@
 # NOTES
 
+## Baseline da refatoração de prévia (0.26.0)
+
+- **Configurações › Sobre › Compartilhar registro de erros** inclui os dados de desempenho da
+  sessão, separados por modo de prévia. Seek e troca automática de clipe contam da
+  descontinuidade de posição até a notificação do primeiro quadro, com janela de 5 s.
+  A troca automática e os contadores do decoder são medidos na Rápida. Os percentis usam até 256 amostras
+  recentes por métrica. O relatório também conta erros 7001 e normaliza o tempo de análise
+  sem cache em milissegundos por minuto de vídeo.
+- Para comparar builds no mesmo aparelho, encerre o processo do app antes de cada sessão.
+  Use o mesmo projeto VFR e separe as sessões de original e proxy. Faça seeks curtos e
+  longos, reproduza pelo menos dez cortes e analise um clipe sem cache. Compartilhe o
+  registro com a revisão do build e a indicação de celular ou DeX.
+- No Linux com JDK 17, `./build-local.sh check` encontrou falhas de ktlint nas fontes de teste
+  Android e 37 achados do Detekt em `13ea09a` e na branch. `./build-local.sh` gerou o APK
+  da branch com 274 testes do core aprovados e um ignorado.
+
 - 2026-10-21: v0.11.1 (versionCode 17) — release debug a partir do commit do Antigravity (1da2be9): timecode SMPTE, avanço quadro a quadro, régua/snapping por quadro. APK assinado com debug key padrão. Sem repo público de releases para o Rise Edit (releases ficam neste repo).
 - Build: JAVA_HOME=/home/box/jdk ANDROID_HOME=/home/box/android ./gradlew assembleDebug
 - 2026-10-21: v0.12.0 (versionCode 18) — Cor LOTE A:

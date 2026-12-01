@@ -3,6 +3,7 @@ package br.com.riseedit
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import br.com.riseedit.core.Clip
 import br.com.riseedit.core.FrameDelta
@@ -11,6 +12,7 @@ import br.com.riseedit.core.MotionAnalysis
 import br.com.riseedit.core.MotionAnalysisEvent
 import br.com.riseedit.core.MotionSample
 import br.com.riseedit.core.MotionTracking
+import br.com.riseedit.diagnostics.Diagnostics
 import br.com.riseedit.motion.CodecFrameSource
 import br.com.riseedit.motion.FeatureTracker
 import br.com.riseedit.motion.GrayFrameSource
@@ -41,7 +43,12 @@ class MotionAnalyzer(
             send(MotionAnalysisEvent.Finished(cached, fromCache = true))
             return@channelFlow
         }
+        val startedMs = SystemClock.elapsedRealtime()
         val analysis = analyzeUncached(clip) { trySend(MotionAnalysisEvent.Progress(it)) }
+        Diagnostics.performance.motionAnalysis(
+            SystemClock.elapsedRealtime() - startedMs,
+            clip.sourceDurationMs
+        )
         runCatching { cache?.save(clip.uri, analysis) }
         send(MotionAnalysisEvent.Finished(analysis, fromCache = false))
     }.buffer(Channel.CONFLATED).flowOn(Dispatchers.Default)

@@ -113,7 +113,13 @@ internal class StabilizationEffect private constructor(
             try {
                 program.use()
                 program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
-                val frame = if (liveInstance && StabilizationLive.comparing) null else resolve(presentationTimeUs)
+                val frame = if (liveInstance &&
+                    StabilizationLive.comparing
+                ) {
+                    null
+                } else {
+                    resolve(presentationTimeUs)
+                }
                 if (frame == null) {
                     program.setFloatUniform("uZoom", 1f)
                     program.setFloatUniform("uAngle", 0f)
@@ -186,15 +192,12 @@ private fun staticResolver(
  * all already scaled by the rolling-shutter amount. Top edge (captured first) shifts opposite
  * to the bottom edge, straightening the jello/wobble a rigid transform cannot.
  */
-internal fun warpUniforms(
-    velocity: Pose,
-    analysis: MotionAnalysis,
-    amount: Double
-): FloatArray = floatArrayOf(
-    (velocity.x * amount / analysis.width).toFloat(),
-    (velocity.y * amount / analysis.height).toFloat(),
-    (velocity.angle * amount * analysis.height / (2 * analysis.width)).toFloat()
-)
+internal fun warpUniforms(velocity: Pose, analysis: MotionAnalysis, amount: Double): FloatArray =
+    floatArrayOf(
+        (velocity.x * amount / analysis.width).toFloat(),
+        (velocity.y * amount / analysis.height).toFloat(),
+        (velocity.angle * amount * analysis.height / (2 * analysis.width)).toFloat()
+    )
 
 private val IDENTITY_SHIFT = floatArrayOf(0f, 0f)
 private val IDENTITY_WARP = floatArrayOf(0f, 0f, 0f)

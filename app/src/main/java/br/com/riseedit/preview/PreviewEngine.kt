@@ -7,9 +7,20 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import br.com.riseedit.VideoEngine
-import br.com.riseedit.core.*
+import br.com.riseedit.core.Clip
+import br.com.riseedit.core.MediaFault
+import br.com.riseedit.core.MotionAnalysis
+import br.com.riseedit.core.Project
 import br.com.riseedit.media.DeviceCapability
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class PreviewQuality(val label: String) { Fast("Rápida"), Faithful("Fiel") }
 
@@ -232,14 +243,33 @@ class PreviewEngine(
         runCatching { faithful?.release() }; faithful = null
         runCatching { fast?.release() }; fast = null
     }
-    private fun listen(source: Player) = source.addListener(object : Player.Listener {
-        override fun onPlayerError(error: PlaybackException) { if (!released && source === player) failed(error) }
-        override fun onRenderedFirstFrame() {
-            if (!released && source === player) { scrubber.frameRendered(); syncScrubPending(); onChanged() }
-        }
-        override fun onIsPlayingChanged(isPlaying: Boolean) { if (!released && source === player) onChanged() }
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { if (!released && source === player) { fast?.tick(muted); onChanged() } }
-    })
+    private fun listen(source: Player) {
+        PreviewPlaybackMetrics.attach(source)
+        source.addListener(
+            object : Player.Listener {
+                override fun onPlayerError(error: PlaybackException) {
+                    if (!released && source === player) failed(error)
+                }
+
+                override fun onRenderedFirstFrame() {
+                    if (released || source !== player) return
+                    scrubber.frameRendered()
+                    syncScrubPending()
+                    onChanged()
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (!released && source === player) onChanged()
+                }
+
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    if (released || source !== player) return
+                    fast?.tick(muted)
+                    onChanged()
+                }
+            }
+        )
+    }
     private inline fun guard(block: () -> Unit) {
         try { block() } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { failed(error) }
