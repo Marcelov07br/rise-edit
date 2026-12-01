@@ -21,8 +21,8 @@ import br.com.riseedit.core.color.ColorGrade
  * Camadas de ajuste after composition. Export/Fiel: added to the Composition-level effects
  * (`Composition.Builder.setEffects`, Media3 1.9.0 — runs on the compositor output, i.e. main video
  * + overlays, before the text overlay), activated per frame by presentationTimeUs (composition
- * time) inside each layer's window. Prévia Rápida: [live] after the clip color effect, timed by
- * [ColorLive.projectMs] (ExoPlayer's presentation time carries renderer offsets).
+ * time) inside each layer's window. The live preview maps input stream timestamps to
+ * project time after the clip color effect.
  * Each active layer = one [ColorPass] draw (same shader as the take color), chained through two
  * scratch textures, the last one into Media3's output framebuffer; opacity = uAmount mix.
  */
@@ -51,7 +51,8 @@ internal class AdjustmentLayersEffect private constructor(
             }, true, preview, snapshot.all { it.isNeutral })
         }
 
-        val live = AdjustmentLayersEffect({ _ -> ColorLive.layerPasses() }, false, true, false)
+        fun live(source: (Long) -> List<AdjustmentPass>) =
+            AdjustmentLayersEffect(source, static = false, preview = true, empty = false)
     }
 
     private class Program(

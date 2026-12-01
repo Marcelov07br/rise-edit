@@ -3,53 +3,38 @@
 package br.com.riseedit.preview
 
 import android.content.Context
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.ScrubbingModeParameters
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.SilenceMediaSource
 import br.com.riseedit.core.MediaFault
+import br.com.riseedit.core.MotionAnalysis
 import br.com.riseedit.core.Project
+import br.com.riseedit.media.FrameCompat
 import kotlin.math.min
 
 /** Decodes the existing original/proxy track. A renderer size limit cannot turn it into a 480p decode. */
-internal class FastPreview(context: Context, liveEffects: Boolean = true) {
-    val player = ExoPlayer.Builder(context).build().apply {
-        setSeekParameters(androidx.media3.exoplayer.SeekParameters.EXACT)
-        // 0.19.3: scrub decodes video only and asks the codec to run faster (Media3 1.9 API).
-        setScrubbingModeParameters(
-            androidx.media3.exoplayer.ScrubbingModeParameters.DEFAULT.buildUpon()
-                .setDisabledTrackTypes(setOf(androidx.media3.common.C.TRACK_TYPE_AUDIO))
-                .setShouldIncreaseCodecOperatingRate(true)
-                .build()
-        )
-        // Same shaders as export; they read ColorLive/StabilizationLive each frame (slider
-        // changes need no rebuild). Must be set before the first prepare().
-        if (liveEffects) {
-            runCatching {
-                setVideoEffects(
-                    listOf(
-                        br.com.riseedit.color.ColorAdjustEffect.live,
-                        br.com.riseedit.color.AdjustmentLayersEffect.live,
-                        br.com.riseedit.StabilizationEffect.live
-                    )
-                )
-            }
-                .onFailure {
-                    br.com.riseedit.diagnostics.Diagnostics.log(
-                        "cor",
-                        "Efeitos ao vivo indisponíveis na prévia",
-                        it
-                    )
-                }
-        }
-    }
+internal class FastPreview(
+    context: Context,
+    stages: Set<PreviewEffectStage> = PreviewEffectStage.entries.toSet()
+) {
+    private val renderState = PreviewRenderState()
+    private val frameProcessor = FrameCompat.factory()
+    val usesFrameCompat get() = frameProcessor != null
+    val player: ExoPlayer = createPlayer(context, stages)
     private val sources = DefaultMediaSourceFactory(context)
     private val audioLayers = FastAudioLayers(context)
     private var timeline = PreviewTimeline(emptyList())
+    private var projectId: String? = null
     private var slots = emptyList<PreviewSlot>()
     private var faults = emptyMap<String, MediaFault>()
     private var atEnd = false
+    private var changingPlaylist = false
     val currentIndex: Int get() = player.currentMediaItemIndex
     val fault: MediaFault? get() = timeline.clips.getOrNull(currentIndex)?.let { faults[it.id] }
     val positionMs: Long get() = if (atEnd && !player.playWhenReady) {
@@ -62,58 +47,140 @@ internal class FastPreview(context: Context, liveEffects: Boolean = true) {
         )
     }
 
-    fun update(project: Project, newFaults: Map<String, MediaFault>, positionMs: Long) {
-        val speedChanged =
-            timeline.clips.map { it.speedPoints to it.keepPitch } !=
-                project.clips.map { it.speedPoints to it.keepPitch }
+    fun sourceMs(index: Int, positionMs: Long): Long? {
+        val slot = slots.getOrNull(index) ?: return null
+        if (changingPlaylist || slot.unavailable || index != currentIndex) return null
+        if (atEnd && !player.playWhenReady && positionMs == timeline.durationMs) return slot.endMs
+        return (slot.startMs + player.currentPosition).coerceIn(slot.startMs, slot.endMs)
+    }
+
+    fun scrubbing(enabled: Boolean) {
+        player.setScrubbingModeEnabled(enabled)
+        val parameters = if (enabled) SeekParameters.CLOSEST_SYNC else SeekParameters.EXACT
+        player.setSeekParameters(parameters)
+    }
+
+    private fun createPlayer(context: Context, stages: Set<PreviewEffectStage>): ExoPlayer {
+        val builder = if (stages.isEmpty()) {
+            ExoPlayer.Builder(context)
+        } else {
+            ExoPlayer.Builder(
+                context,
+                PreviewRenderersFactory(context, frameProcessor, renderState, stages)
+            )
+        }
+        return builder.build().apply {
+            setSeekParameters(SeekParameters.EXACT)
+            setScrubbingModeParameters(
+                ScrubbingModeParameters.DEFAULT.buildUpon()
+                    .setDisabledTrackTypes(setOf(C.TRACK_TYPE_AUDIO))
+                    .setShouldIncreaseCodecOperatingRate(true)
+                    .build()
+            )
+            // Request the GL graph. The renderer registers the effects with each input stream.
+            if (stages.isNotEmpty()) setVideoEffects(emptyList())
+        }
+    }
+
+    fun update(
+        project: Project,
+        newFaults: Map<String, MediaFault>,
+        analyses: Map<String, MotionAnalysis>,
+        positionMs: Long
+    ) {
+        val previousTimeline = timeline
+        val previousSlots = slots
+        val previousIndex = currentIndex
+        val projectChanged = projectId != project.id
         timeline = PreviewTimeline(project.clips)
+        projectId = project.id
         faults = newFaults
         audioLayers.update(project)
-        val newSlots = project.clips.map { clip ->
+        slots = project.clips.map { clip ->
             PreviewSlot(
+                project.id,
                 clip.id,
                 project.previewUri(clip),
                 clip.startMs,
                 clip.endMs,
-                clip.durationMs,
-                newFaults.containsKey(clip.id)
+                if (clip.id in newFaults) clip.durationMs else null
             )
         }
-        if (slots != newSlots) {
-            slots = newSlots
-            val playlist = slots.map { slot ->
-                if (slot.unavailable) {
-                    SilenceMediaSource.Factory().setDurationUs(
-                        slot.durationMs * 1_000
-                    ).setTag(slot.id).createMediaSource()
-                } else {
-                    sources.createMediaSource(
-                        MediaItem.Builder().setUri(
-                            slot.uri
-                        ).setMediaId(slot.id).setClippingConfiguration(
-                            MediaItem.ClippingConfiguration.Builder().setStartPositionMs(
-                                slot.startMs
-                            ).setEndPositionMs(slot.endMs).build()
-                        ).build()
-                    )
-                }
+        renderState.update(timeline, slots, analyses, project.adjustmentLayers)
+        if (projectChanged || previousSlots != slots) {
+            changingPlaylist = true
+            try {
+                updatePlaylist(projectChanged, previousSlots, positionMs)
+            } catch (error: Exception) {
+                // On retry, rebuild from the model if ExoPlayer accepted only part of the edit.
+                projectId = null
+                throw error
+            } finally {
+                changingPlaylist = false
             }
-            if (playlist.isEmpty()) {
-                player.clearMediaItems()
-                player.stop()
-                atEnd = false
-            } else {
-                val index = timeline.indexAt(positionMs)
-                player.setMediaSources(playlist, index, seekPosition(index, positionMs))
-                player.prepare()
-                atEnd = positionMs >= timeline.durationMs
-            }
-        } else if (slots.isNotEmpty() && player.playbackState == Player.STATE_IDLE) {
+        }
+        if (slots.isEmpty()) return
+        val index = timeline.indexAt(positionMs)
+        val sameMapping = previousSlots.getOrNull(previousIndex) == slots[index] &&
+            previousTimeline.starts.getOrNull(previousIndex) == timeline.starts[index] &&
+            previousTimeline.clips.getOrNull(previousIndex)?.speedPoints ==
+            timeline.clips[index].speedPoints
+        if (player.playbackState == Player.STATE_IDLE) {
             seek(positionMs)
             player.prepare()
-        } else if (speedChanged) {
+        } else if (!projectChanged && !sameMapping) {
             seek(positionMs)
         }
+    }
+
+    private fun updatePlaylist(
+        projectChanged: Boolean,
+        previous: List<PreviewSlot>,
+        positionMs: Long
+    ) {
+        if (slots.isEmpty()) {
+            player.clearMediaItems()
+            player.stop()
+            atEnd = false
+            return
+        }
+        if (projectChanged) {
+            val index = timeline.indexAt(positionMs)
+            player.setMediaSources(slots.map(::mediaSource), index, seekPosition(index, positionMs))
+            atEnd = positionMs >= timeline.durationMs
+            return
+        }
+        previewPlaylistEdits(previous, slots).forEach { edit ->
+            when (edit) {
+                is PreviewPlaylistEdit.Add -> player.addMediaSource(
+                    edit.index,
+                    mediaSource(edit.slot)
+                )
+                is PreviewPlaylistEdit.Move -> player.moveMediaItem(edit.from, edit.to)
+                is PreviewPlaylistEdit.Remove -> player.removeMediaItem(edit.index)
+                is PreviewPlaylistEdit.Replace -> {
+                    // Add first so ExoPlayer never exposes an empty playlist when replacing the only clip.
+                    player.addMediaSource(edit.index + 1, mediaSource(edit.slot))
+                    player.removeMediaItem(edit.index)
+                }
+            }
+        }
+    }
+
+    private fun mediaSource(slot: PreviewSlot): MediaSource {
+        val silenceDuration = slot.placeholderDurationMs
+        if (silenceDuration != null) {
+            return SilenceMediaSource.Factory().setDurationUs(silenceDuration * 1_000)
+                .setTag(slot).createMediaSource()
+        }
+        val trim = MediaItem.ClippingConfiguration.Builder()
+            .setStartPositionMs(slot.startMs)
+            .setEndPositionMs(slot.endMs)
+            .build()
+        return sources.createMediaSource(
+            MediaItem.Builder().setUri(slot.uri).setMediaId(slot.id).setTag(slot)
+                .setClippingConfiguration(trim).build()
+        )
     }
 
     fun seek(positionMs: Long) {
@@ -126,7 +193,7 @@ internal class FastPreview(context: Context, liveEffects: Boolean = true) {
 
     private fun seekPosition(index: Int, globalMs: Long): Long {
         val slot = slots[index]
-        val duration = if (slot.unavailable) slot.durationMs else slot.endMs - slot.startMs
+        val duration = slot.mediaDurationMs
         val local = if (slot.unavailable) {
             timeline.localOutput(
                 index,
@@ -139,6 +206,7 @@ internal class FastPreview(context: Context, liveEffects: Boolean = true) {
     }
 
     fun tick(muted: Boolean) {
+        if (changingPlaylist) return
         val index = currentIndex
         val clip = timeline.clips.getOrNull(index) ?: return
         val unavailable = slots.getOrNull(index)?.unavailable ?: return

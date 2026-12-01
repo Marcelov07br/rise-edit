@@ -58,6 +58,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun generateProxies() = proxies.scan(force = true)
 
     val player: Player get() = preview.engine.player
+    internal val previewPlayhead get() = preview.engine.playhead
     val previewClip get() = preview.engine.activeClip
     val previewSourceMs get() = preview.engine.activeSourceMs
     val scrubPending get() = preview.engine.scrubPending

@@ -3,11 +3,10 @@
 package br.com.riseedit.editor
 
 import android.content.Context
+import br.com.riseedit.preview.PlayheadSnapshot
 import br.com.riseedit.preview.PreviewEngine
 import br.com.riseedit.preview.PreviewQuality
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 internal class EditorPreview(
@@ -20,21 +19,17 @@ internal class EditorPreview(
     init {
         document.onProjectChanged = ::rebuild
         scope.launch {
-            while (isActive) {
-                engine.updatePlayback()
-                if (document.current.busy == null) {
-                    document.update {
-                        it.copy(
-                            positionMs = engine.positionMs,
-                            playing = engine.player.isPlaying,
-                            previewQuality = engine.quality,
-                            previewFault = engine.fault
-                        )
-                    }
-                }
-                delay(33)
-            }
+            engine.playhead.collect(::syncPlayhead)
         }
+    }
+
+    private fun syncPlayhead(playhead: PlayheadSnapshot) = document.update {
+        if (it.busy != null || it.project.id != playhead.projectId) return@update it
+        it.copy(
+            positionMs = playhead.positionMs,
+            playing = playhead.playing,
+            previewFault = playhead.fault
+        )
     }
 
     private fun changed() = document.update {
@@ -66,6 +61,7 @@ internal class EditorPreview(
                 state.positionMs,
                 state.previewRequested
             )
+            syncPlayhead(engine.playhead.value)
         } catch (error: Exception) {
             document.message("Prévia indisponível: ${error.localizedMessage}")
         }

@@ -19,10 +19,6 @@ import java.nio.ByteOrder
 
 /** Live state for the fast preview player and the hold-to-compare button. */
 internal object ColorLive {
-    @Volatile var adjust: ColorAdjust = ColorAdjust.NEUTRAL
-
-    @Volatile var grade: ColorGrade = ColorGrade()
-
     /** True while the user holds "Comparar": every ColorAdjustEffect outputs the original. */
     @Volatile var holdOriginal = false
 
@@ -41,32 +37,16 @@ internal object ColorLive {
     /** True while the paused GL overlay covers the player (no seek-redraw needed). */
     @Volatile var overlayActive = false
 
-    /** Keyframed color of the selected clip; null = static [adjust]/[grade]. */
-    @Volatile var keys: br.com.riseedit.core.Clip? = null
-
-    /** Source position of the playing clip (set by PreviewPanel each frame); drives [keys]. */
-    @Volatile var sourceMs: Long = 0
-
     /** Last paused frame rendered by the export shader (scopes reuse it, no extra GPU pass). */
     val scopeFrame = androidx.compose.runtime.mutableStateOf<android.graphics.Bitmap?>(null)
-
-    /** Adjustment layers of the project + playhead (project time), for the fast preview. */
-    @Volatile var layers: List<br.com.riseedit.core.AdjustmentLayer> = emptyList()
-
-    @Volatile var projectMs: Long = 0
-
-    fun layerPasses() = br.com.riseedit.core.AdjustmentStack.at(layers, projectMs)
-
-    /** What the live effect draws now. */
-    fun current(): Pair<ColorAdjust, ColorGrade> = keys?.colorAt(sourceMs) ?: (adjust to grade)
 }
 
 /**
  * One pass, fixed order: [grade LUT if lutBeforeAdjust] → exposure → temperature/tint →
  * contrast(pivot) → shadows/highlights → saturation/vibrance → HSL → lift/gamma/gain → curves →
  * [grade LUT]. Formulas come from [ColorAdjustMath.GLSL] (shared source).
- * Static instances (export/faithful preview) are no-ops when neutral; the live instance reads
- * [ColorLive] every frame so the fast preview needs no pipeline rebuild on slider changes.
+ * Static instances (export/faithful preview) are no-ops when neutral. A live instance resolves
+ * color from its input stream at each decoded frame's source time.
  */
 internal class ColorAdjustEffect private constructor(
     private val source: (Long) -> Pair<ColorAdjust, ColorGrade>,
@@ -107,7 +87,8 @@ internal class ColorAdjustEffect private constructor(
         Program(source, preview, useHdr)
 
     companion object {
-        val live = ColorAdjustEffect({ _ -> ColorLive.current() }, false, true)
+        fun live(source: (Long) -> Pair<ColorAdjust, ColorGrade>) =
+            ColorAdjustEffect(source, static = false, preview = true)
     }
 
     private class Program(

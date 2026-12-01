@@ -78,6 +78,32 @@ class PreviewEngineTest {
     }
 
     @Test
+    fun trimmingTheNextClipKeepsTheCurrentPlaylistPeriod() = withFixture { uri ->
+        val first = clip(uri, "Current", 500, 1_500)
+        val next = clip(uri, "Next", 1_600, 2_600)
+        val project = Project(listOf(first, next))
+        val trimmed = next.trim(1_800, next.endMs)
+        PreviewSession().use { session ->
+            session.awaitFrame("Frame before changing the next clip", 0) {
+                it.update(project, emptyMap(), emptyMap(), 300, PreviewQuality.Fast)
+            }
+            onMain {
+                val engine = session.engine
+                val player = engine.player
+                val currentPeriod = player.currentTimeline.getUidOfPeriod(0)
+                val edited = project.copy(clips = listOf(first, trimmed))
+                engine.update(edited, emptyMap(), emptyMap(), 300)
+                assertSame(player, engine.player)
+                assertEquals(currentPeriod, player.currentTimeline.getUidOfPeriod(0))
+                assertEquals(first.id, engine.activeClip?.id)
+            }
+            session.awaitFrame("Frame in the edited clip", 1) { it.seek(1_200) }
+            session.assertPosition(1_200, trimmed, 2_000)
+            session.assertNoPlaybackErrors()
+        }
+    }
+
+    @Test
     fun missingFirstAndMiddleSlotsKeepTheirDurationAndFollowingVideoRenders() = withFixture { uri ->
         val missingFirst = missingClip("Missing first", 600)
         val following = clip(uri, "Following missing first", 400, 1_300)

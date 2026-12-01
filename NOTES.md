@@ -1,5 +1,17 @@
 # NOTES
 
+## Fase 1 da refatoração de prévia
+
+- Na Rápida, o ExoPlayer usa o modo de registro tolerante do Media3 a partir do SDK 37 ou
+  após a primeira falha de registro de quadros com erro 7001. A tentativa preserva a posição
+  e os efeitos. Falhas identificadas num efeito desativam só esse efeito e aparecem no registro.
+- Cor, camadas de ajuste e estabilização recebem o trecho e o timestamp do renderer antes do GL.
+  A playlist aplica inclusões, remoções, movimentos e substituições pontuais. Um relógio do motor
+  publica a posição, a fonte e o clipe para a interface.
+- Para testar no aparelho, selecione **Rápida**, reproduza cortes entre trechos do mesmo arquivo
+  com cores diferentes e faça seeks para os dois lados dos cortes. Repita com curvas de velocidade
+  e proxies. Use o registro de desempenho para comparar com a Fase 0.
+
 ## Baseline da refatoração de prévia (0.26.0)
 
 - **Configurações › Sobre › Compartilhar registro de erros** inclui os dados de desempenho da

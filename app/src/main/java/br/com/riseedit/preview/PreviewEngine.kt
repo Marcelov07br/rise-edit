@@ -3,7 +3,6 @@ package br.com.riseedit.preview
 
 import android.content.Context
 import androidx.annotation.MainThread
-import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import br.com.riseedit.VideoEngine
@@ -11,6 +10,7 @@ import br.com.riseedit.core.Clip
 import br.com.riseedit.core.MediaFault
 import br.com.riseedit.core.MotionAnalysis
 import br.com.riseedit.core.Project
+import br.com.riseedit.diagnostics.Diagnostics
 import br.com.riseedit.media.DeviceCapability
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -18,6 +18,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -38,9 +40,7 @@ class PreviewEngine(
     private var analyses = emptyMap<String, MotionAnalysis>()
     private var suppliedFaults = emptyMap<String, MediaFault>()
     private val runtimeFaults = mutableMapOf<String, MediaFault>()
-    /** False after the color effect failed on this device: fast preview runs without it. */
-    var colorPreviewAvailable = true
-        private set
+    private val fastRecovery = FastPreviewRecovery(this.context, onMessage)
     private var fast: FastPreview? = FastPreview(this.context)
     private var faithful: FaithfulPreview? = null
     private var lastPlayer: Player = fast!!.player
@@ -59,7 +59,9 @@ class PreviewEngine(
     private var released = false
     private var revision = 0L
     private var pending: Job? = null
-    private val ticker = scope.launch(Dispatchers.Main.immediate) { while (isActive) { updatePlayback(); delay(50) } }
+    private val playback = MutableStateFlow(PlayheadSnapshot(project.id))
+    internal val playhead = playback.asStateFlow()
+    private val ticker: Job
     var quality: PreviewQuality = PreviewQuality.Fast
         private set
     /** Fiel is the default; Rápida is an optional scrub mode. */
@@ -75,13 +77,18 @@ class PreviewEngine(
     val positionMs: Long get() = scrubTarget?.takeIf { scrubbing } ?: runCatching { fast?.positionMs ?: faithful?.player?.currentPosition ?: lastPosition }
         .getOrDefault(lastPosition).coerceIn(0, timeline.durationMs)
     val durationMs: Long get() = timeline.durationMs
-    val activeClip: Clip? get() = project.clips.getOrNull(timeline.indexAt(positionMs))
-    val activeSourceMs: Long get() {
-        val index = timeline.indexAt(positionMs)
-        return timeline.clips.getOrNull(index)?.sourceAt(timeline.localOutput(index, positionMs)) ?: 0
+    val activeClip: Clip? get() = project.clips.getOrNull(playback.value.clipIndex)
+    val activeSourceMs: Long get() = playback.value.sourceMs
+    val fault: MediaFault? get() = playback.value.fault
+    init {
+        listen(lastPlayer)
+        ticker = scope.launch(Dispatchers.Main.immediate) {
+            while (isActive) {
+                updatePlayback()
+                delay(33)
+            }
+        }
     }
-    val fault: MediaFault? get() = activeClip?.let { suppliedFaults[it.id] ?: runtimeFaults[it.id] }
-    init { listen(lastPlayer) }
 
     fun update(project: Project, analyses: Map<String, MotionAnalysis>, faults: Map<String, MediaFault>,
                positionMs: Long, quality: PreviewQuality = this.quality) {
@@ -97,12 +104,15 @@ class PreviewEngine(
         this.analyses = analyses.toMap(); suppliedFaults = faults.toMap()
         lastPosition = positionMs.coerceIn(0, project.durationMs)
         if (project.clips.isEmpty()) playing = false
-        if (quality == PreviewQuality.Fast || project.clips.isEmpty()) guard {
-            activateFast(lastPosition)
-            if (projectChanged) fast?.seek(lastPosition)
-        }
-        else {
-            fast?.let { guard { it.update(project, allFaults(), lastPosition); it.tick(muted) } }
+        if (quality == PreviewQuality.Fast || project.clips.isEmpty()) {
+            guard { activateFast(lastPosition) }
+        } else {
+            fast?.let { preview ->
+                guard {
+                    preview.update(project, allFaults(), this.analyses, lastPosition)
+                    preview.tick(muted)
+                }
+            }
             val requestedRevision = revision
             val snapshotAnalyses = this.analyses
             pending = scope.launch(Dispatchers.Main.immediate) {
@@ -134,11 +144,12 @@ class PreviewEngine(
                     next.player.volume = if (muted) 0f else 1f
                     next.player.setScrubbingModeEnabled(scrubbing)
                     next.player.playWhenReady = playing
-                    onChanged()
+                    notifyChanged()
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { fallback("A prévia fiel não pôde ser preparada. A prévia rápida continua disponível.") }
             }
         }
+        publishPlayhead()
     }
 
     fun seek(ms: Long) {
@@ -148,18 +159,18 @@ class PreviewEngine(
             scrubTarget = lastPosition
             scrubber.request(lastPosition)
             syncScrubPending()
-            onChanged()
+            notifyChanged()
             return
         }
         guard { fast?.seek(lastPosition); faithful?.seek(lastPosition); fast?.tick(muted) }
-        onChanged()
+        notifyChanged()
     }
     fun togglePlay() {
         if (released || project.clips.isEmpty()) return
         if (!playing && (positionMs >= project.durationMs - 1 || player.playbackState == Player.STATE_ENDED)) seek(0)
         playing = !playing
         guard { player.playWhenReady = playing; faithful?.resetWatchdog() }
-        onChanged()
+        notifyChanged()
     }
     fun pause() {
         if (released) return
@@ -186,8 +197,7 @@ class PreviewEngine(
         if (released) return
         scrubbing = enabled
         guard {
-            fast?.player?.setScrubbingModeEnabled(enabled)
-            fast?.player?.setSeekParameters(if (enabled) androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC else androidx.media3.exoplayer.SeekParameters.EXACT)
+            fast?.scrubbing(enabled)
             faithful?.player?.setScrubbingModeEnabled(enabled); faithful?.resetWatchdog()
         }
         if (!enabled) {
@@ -197,13 +207,13 @@ class PreviewEngine(
             scrubTarget = null
         }
         syncScrubPending()
-        onChanged()
+        notifyChanged()
     }
     fun setMuted(enabled: Boolean) {
         muted = enabled
         if (!released) guard { fast?.tick(muted); faithful?.player?.volume = if (muted) 0f else 1f }
     }
-    fun updatePlayback() {
+    private fun updatePlayback() {
         if (released) return
         guard {
             fast?.tick(muted)
@@ -211,7 +221,24 @@ class PreviewEngine(
             if (player.playbackState == Player.STATE_ENDED) playing = false
             if (faithful?.stalled(playing, scrubbing) == true) fallback("A prévia Fiel parou de responder neste vídeo; usando a Rápida.")
         }
+        publishPlayhead()
     }
+
+    private fun publishPlayhead() {
+        if (released) return
+        playback.value = timeline.samplePlayhead(
+            project.id,
+            positionMs,
+            fast.takeUnless { scrubbing && scrubTarget != null },
+            player.isPlaying
+        ) { suppliedFaults[it] ?: runtimeFaults[it] }
+    }
+
+    private fun notifyChanged() {
+        publishPlayhead()
+        onChanged()
+    }
+
     fun release() {
         if (released) return
         released = true; pending?.cancel(); ticker.cancel(); releasePlayers()
@@ -220,13 +247,18 @@ class PreviewEngine(
     private fun allFaults() = suppliedFaults + runtimeFaults
     private fun activateFast(positionMs: Long) {
         val changed = fast == null
-        if (changed) { releasePlayers(); fast = FastPreview(context, colorPreviewAvailable); lastPlayer = fast!!.player; listen(lastPlayer) }
+        if (changed) {
+            releasePlayers()
+            fast = FastPreview(context, fastRecovery.effects)
+            lastPlayer = fast!!.player
+            listen(lastPlayer)
+        }
         quality = PreviewQuality.Fast
-        fast!!.update(project, allFaults(), positionMs)
+        fast!!.update(project, allFaults(), analyses, positionMs)
         fast!!.tick(muted)
-        fast!!.player.setScrubbingModeEnabled(scrubbing)
+        fast!!.scrubbing(scrubbing)
         fast!!.player.playWhenReady = playing
-        if (changed) onChanged()
+        if (changed) notifyChanged()
     }
     fun clearDegraded() { degraded = null }
     private fun fallback(message: String) {
@@ -236,7 +268,8 @@ class PreviewEngine(
         pending?.cancel(); revision++
         requestedQuality = PreviewQuality.Fast
         guard { activateFast(position) }
-        onMessage(message); onChanged()
+        onMessage(message)
+        notifyChanged()
     }
     private fun releasePlayers() {
         lastPosition = positionMs
@@ -246,28 +279,20 @@ class PreviewEngine(
     private fun listen(source: Player) {
         PreviewPlaybackMetrics.attach(source)
         source.addListener(
-            object : Player.Listener {
-                override fun onPlayerError(error: PlaybackException) {
-                    if (!released && source === player) failed(error)
-                }
-
-                override fun onRenderedFirstFrame() {
-                    if (released || source !== player) return
+            PreviewPlayerEvents(
+                isCurrent = { !released && source === player },
+                onError = ::failed,
+                onFrame = {
                     scrubber.frameRendered()
                     syncScrubPending()
-                    onChanged()
-                }
-
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    if (!released && source === player) onChanged()
-                }
-
-                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                    if (released || source !== player) return
+                    notifyChanged()
+                },
+                onPlaying = ::notifyChanged,
+                onTransition = {
                     fast?.tick(muted)
-                    onChanged()
+                    notifyChanged()
                 }
-            }
+            )
         )
     }
     private inline fun guard(block: () -> Unit) {
@@ -289,39 +314,32 @@ class PreviewEngine(
         br.com.riseedit.diagnostics.Diagnostics.log("prévia", "erro do player (${quality.label})", error)
         br.com.riseedit.diagnostics.ColorDiagnostics.report(context, "prévia ${quality.label}", error, project)
         if (faithful != null) { faithfulFailed(error); return }
-        val clip = fast?.currentIndex?.let { project.clips.getOrNull(it) } ?: activeClip
-        if (clip == null || fault != null) { playing = false; runCatching { player.pause() }; onMessage("A prévia está indisponível para este trecho."); return }
         val position = positionMs
-        if (colorPreviewAvailable && isEffectFailure(error)) {
-            br.com.riseedit.diagnostics.Diagnostics.log("cor", "efeito de cor falhou na prévia: ${technical(error)}", error)
-            colorPreviewAvailable = false
-            releasePlayers()
-            runCatching { activateFast(position) }.onFailure { playing = false }
-            onMessage("A cor na prévia Rápida falhou neste aparelho; mostrando sem cor. A exportação é separada e avisa se falhar."); onChanged()
+        if (fastRecovery.recover(error, fast?.usesFrameCompat) { restartFast(position) }) return
+        val clip = fast?.currentIndex?.let { project.clips.getOrNull(it) } ?: activeClip
+        if (clip == null || allFaults().containsKey(clip.id)) {
+            playing = false
+            runCatching { player.pause() }
+            onMessage("A prévia está indisponível para este trecho.")
             return
         }
         runtimeFaults[clip.id] = MediaFault.PreviewFailed(technical(error), error)
         runCatching { activateFast(position) }.onFailure { playing = false; runCatching { player.pause() } }
-        onMessage("Um clipe não pôde ser reproduzido. Sua posição foi preservada na timeline."); onChanged()
+        onMessage("Um clipe não pôde ser reproduzido. Sua posição foi preservada na timeline.")
+        notifyChanged()
+    }
+
+    private fun restartFast(position: Long) {
+        releasePlayers()
+        runCatching { activateFast(position) }.onFailure {
+            playing = false
+            Diagnostics.log("prévia", "rápida: a reabertura da prévia falhou", it)
+        }
+        notifyChanged()
     }
 }
 
 internal const val FAITHFUL_FAILED = "A prévia Fiel falhou neste vídeo; usando a Rápida. A exportação é separada e avisa se falhar."
-
-/** Video effect / GL failures (not the media file): VFP error codes or a VFP/GL cause. */
-internal fun isEffectFailure(error: Throwable): Boolean {
-    val code = (error as? PlaybackException)?.errorCode
-    if (code != null && code in 7000..7999) return true
-    var c: Throwable? = error
-    while (c != null) {
-        if (c is androidx.media3.common.VideoFrameProcessingException ||
-            c is androidx.media3.common.util.GlUtil.GlException ||
-            c is UnsupportedOperationException
-        ) return true
-        c = c.cause
-    }
-    return false
-}
 
 internal fun technical(error: Throwable): String {
     val code = (error as? PlaybackException)?.let { "${it.errorCodeName} (${it.errorCode})" }

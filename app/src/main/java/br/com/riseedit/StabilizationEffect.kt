@@ -19,42 +19,12 @@ import br.com.riseedit.core.Pose
 import br.com.riseedit.core.Stabilization
 
 /**
- * Live state for the fast preview player, following the ColorLive pattern: PreviewPanel writes
- * the current clip's corrections/analysis and the playhead source time every frame, so slider
- * changes never rebuild the player — the GL pass just reads new uniforms.
- */
-internal object StabilizationLive {
-    /** Corrections of the clip under the playhead (empty = pass-through). */
-    @Volatile var corrections: List<Correction> = emptyList()
-
-    /** Analysis frame of that clip (aspect + pixel→UV conversion); null = pass-through. */
-    @Volatile var analysis: MotionAnalysis? = null
-
-    @Volatile var settings: Stabilization = Stabilization()
-
-    /** True while the user holds "Antes / depois": the pass draws the original. */
-    @Volatile var comparing = false
-
-    /**
-     * Clipping start (source ms) of the item under the playhead. FastPreview's ExoPlayer hands
-     * effects item-relative times (MediaCodecVideoRenderer adjusts by -startPositionUs, Media3
-     * 1.9.0), so the frame's source time is clipStartMs + presentationTimeUs / 1000.
-     */
-    @Volatile var clipStartMs: Long = 0
-
-    /** Bumped on every live change so Compose state that depends on it recomposes. */
-    val tick = androidx.compose.runtime.mutableIntStateOf(0)
-}
-
-/**
  * Rise stabilization as one GL pass: the rigid correction (translate/rotate/zoom — same matrix
  * the former MatrixTransformation produced) plus, when [Stabilization.method] is WARP, a
  * per-line rolling-shutter straightening driven by the measured frame-to-frame velocity.
- * Static instances (export/faithful preview) resolve corrections from the clip, computed once;
- * the live instance reads [StabilizationLive] every frame so the fast preview needs no rebuild.
+ * Each instance resolves corrections for the input clip and the frame's source time.
  */
 internal class StabilizationEffect private constructor(
-    private val liveInstance: Boolean,
     private val resolve: (Long) -> Frame?
 ) : GlEffect {
     /** One clip in the export/faithful composition: corrections keyed by composition time. */
@@ -62,10 +32,10 @@ internal class StabilizationEffect private constructor(
         clip: Clip,
         analysis: MotionAnalysis,
         timelineStartMs: Long
-    ) : this(false, staticResolver(clip, analysis, timelineStartMs))
+    ) : this(staticResolver(clip, analysis, timelineStartMs))
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
-        Program(liveInstance, resolve, useHdr)
+        Program(resolve, useHdr)
 
     /** What the pass draws for one frame; null = identity (pass-through copy). */
     internal data class Frame(
@@ -75,23 +45,10 @@ internal class StabilizationEffect private constructor(
     )
 
     companion object {
-        val live = StabilizationEffect(liveInstance = true) { us ->
-            val analysis = StabilizationLive.analysis
-            val corrections = StabilizationLive.corrections
-            if (analysis == null || corrections.isEmpty()) {
-                null
-            } else {
-                Frame(
-                    MotionSmoother.at(corrections, StabilizationLive.clipStartMs + us / 1000),
-                    analysis,
-                    StabilizationLive.settings.warpAmount
-                )
-            }
-        }
+        fun live(resolve: (Long) -> Frame?) = StabilizationEffect(resolve)
     }
 
     private class Program(
-        private val liveInstance: Boolean,
         private val resolve: (Long) -> Frame?,
         useHdr: Boolean
     ) : BaseGlShaderProgram(useHdr, 1) {
@@ -113,13 +70,7 @@ internal class StabilizationEffect private constructor(
             try {
                 program.use()
                 program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
-                val frame = if (liveInstance &&
-                    StabilizationLive.comparing
-                ) {
-                    null
-                } else {
-                    resolve(presentationTimeUs)
-                }
+                val frame = resolve(presentationTimeUs)
                 if (frame == null) {
                     program.setFloatUniform("uZoom", 1f)
                     program.setFloatUniform("uAngle", 0f)

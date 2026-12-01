@@ -47,7 +47,6 @@ import br.com.riseedit.core.ColorAdjust
 import br.com.riseedit.core.MediaFault
 import br.com.riseedit.core.MotionSmoother
 import br.com.riseedit.core.Pose
-import br.com.riseedit.core.Stabilization
 import br.com.riseedit.core.StabilizeMethod
 import br.com.riseedit.core.TextLayer
 import br.com.riseedit.core.Timeline
@@ -110,12 +109,15 @@ fun PreviewPanel(
 ) {
     val previewPlayer = vm.player
     val fast = previewPlayer is ExoPlayer
-    val clip = vm.previewClip
+    val playhead by vm.previewPlayhead.collectAsState()
+    val clip = state.project.clips.getOrNull(playhead.clipIndex)
+        .takeIf { state.project.id == playhead.projectId }
+    val sourceMs = playhead.sourceMs
+    val playing = playhead.playing
     val analysis = clip?.let { vm.motionAnalysis(it.uri) }
     val corrections =
         remember(analysis, clip?.stabilization, clip?.startMs, clip?.endMs, state.comparing) {
             if (analysis != null &&
-                clip != null &&
                 clip.stabilization.enabled &&
                 !state.comparing
             ) {
@@ -124,32 +126,23 @@ fun PreviewPanel(
                 emptyList()
             }
         }
-    // Stabilization now runs in the fast preview's GL pipeline (same shader as the export),
-    // reading these live values each frame — no player rebuild while dragging sliders.
-    StabilizationLive.corrections = corrections
-    StabilizationLive.analysis = if (corrections.isEmpty()) null else analysis
-    StabilizationLive.settings = clip?.stabilization ?: Stabilization()
-    StabilizationLive.comparing = state.comparing
-    StabilizationLive.clipStartMs = clip?.startMs ?: 0L
     // The paused overlay re-draws frames without the GL pipeline: it can reproduce the rigid
     // pose/zoom with a graphicsLayer, but not the per-line warp. RIGID keeps the cheap overlay;
     // WARP falls back to a same-position seek so the paused frame matches play exactly.
     val overlayFriendly = corrections.isEmpty() ||
         clip?.stabilization?.method != StabilizeMethod.WARP
     val zoom = corrections.takeIf { it.isNotEmpty() }
-        ?.let { MotionSmoother.zoomAt(it, vm.previewSourceMs).toFloat() } ?: 1f
+        ?.let { MotionSmoother.zoomAt(it, sourceMs).toFloat() } ?: 1f
     val pose = if (overlayFriendly && corrections.isNotEmpty()) {
-        MotionSmoother.interpolate(corrections, vm.previewSourceMs)
+        MotionSmoother.interpolate(corrections, sourceMs)
     } else {
         Pose()
     }
-    LaunchedEffect(corrections, overlayFriendly, state.playing, fast) {
-        if (!fast) return@LaunchedEffect
-        StabilizationLive.tick.intValue++
-        if (!state.playing) redrawColor(previewPlayer)
+    LaunchedEffect(corrections, overlayFriendly, playing, fast) {
+        if (fast && !playing) redrawColor(previewPlayer)
     }
     val edit = remember { PreviewEditState() }
-    val key = mainTransform(fast, clip, edit.draftFor(clip?.id), vm.previewSourceMs)
+    val key = mainTransform(fast, clip, edit.draftFor(clip?.id), sourceMs)
     val density = LocalDensity.current.density
     val info = clip?.sourceInfo
     val rotated = info?.rotationDegrees in listOf(90, 270)
@@ -161,38 +154,21 @@ fun PreviewPanel(
         16f / 9
     }
     val outputRatio = state.project.aspectRatio.takeIf { it > 0 } ?: sourceRatio
-    // Color keyframes: evaluated at the current source time (paused overlay uses this value;
-    // while playing the live effect reads ColorLive.sourceMs, updated here every frame).
-    val animatedColor = clip?.colorKeys?.isEmpty == false || clip?.masks?.isAnimated == true
-    br.com.riseedit.color.ColorLive.sourceMs = vm.previewSourceMs
-    // Camadas de ajuste: live effect reads these (project time); paused overlay gets the passes.
-    br.com.riseedit.color.ColorLive.layers = state.project.adjustmentLayers
-    br.com.riseedit.color.ColorLive.projectMs = state.positionMs
+    // The paused overlay has its own decoded bitmap. The player resolves effects on its GL stream.
     val layerPasses = androidx.compose.runtime.remember(
         state.project.adjustmentLayers,
         state.positionMs
     ) {
         br.com.riseedit.core.AdjustmentStack.at(state.project.adjustmentLayers, state.positionMs)
     }
-    val (adjust, grade) = clip?.colorAt(vm.previewSourceMs)
+    val (adjust, grade) = clip?.colorAt(sourceMs)
         ?: (ColorAdjust.NEUTRAL to br.com.riseedit.core.color.ColorGrade())
     androidx.compose.runtime.LaunchedEffect(adjust, grade, fast, layerPasses) {
-        if (!fast) return@LaunchedEffect
-        br.com.riseedit.color.ColorLive.adjust = adjust
-        br.com.riseedit.color.ColorLive.grade = grade
-        br.com.riseedit.color.ColorLive.keys = clip?.takeIf { animatedColor }
-        if (state.playing && animatedColor) return@LaunchedEffect // live effect samples per frame
-        if (animatedColor) {
-            android.util.Log.d(
-                "RiseColor",
-                "keyframed color at ${vm.previewSourceMs}ms groups=${clip?.colorKeys?.tracks?.keys}"
-            )
-        }
-        redrawColor(previewPlayer)
+        if (fast && !playing) redrawColor(previewPlayer)
     }
     val index = state.project.clips.indexOfFirst { it.id == clip?.id }
     val local = (
-        state.positionMs -
+        playhead.positionMs -
             state.project.clips.take(index.coerceAtLeast(0)).sumOf { it.durationMs }
         ).coerceAtLeast(0)
     val fade = clip?.let { min(it.fadeMs, it.durationMs / 2) } ?: 0
@@ -329,7 +305,7 @@ fun PreviewPanel(
                     if (fast && clip != null && vm.scrubPending) {
                         br.com.riseedit.MediaAssets.nearestCached(
                             clip.effectiveUri(true),
-                            vm.previewSourceMs
+                            sourceMs
                         )?.let {
                             androidx.compose.foundation.Image(
                                 it.asImageBitmap(),
@@ -342,8 +318,8 @@ fun PreviewPanel(
                     if (fast && clip != null && overlayFriendly) {
                         br.com.riseedit.color.PausedColorOverlay(
                             clip = clip,
-                            sourceMs = { vm.previewSourceMs },
-                            playing = state.playing,
+                            sourceMs = { sourceMs },
+                            playing = playing,
                             adjust = adjust,
                             grade = grade,
                             layers = layerPasses,
@@ -385,7 +361,7 @@ fun PreviewPanel(
                             index.takeIf {
                                 it >= 0
                             },
-                            vm.previewSourceMs,
+                            sourceMs,
                             outputRatio,
                             textDraft,
                             draftLookAll
@@ -471,8 +447,8 @@ fun PreviewPanel(
         if (clip != null) {
             br.com.riseedit.color.ScopesOverlay(
                 clip,
-                { vm.previewSourceMs },
-                state.playing,
+                { sourceMs },
+                playing,
                 Modifier.align(Alignment.TopEnd).padding(6.dp)
             )
         }
