@@ -1,7 +1,6 @@
 package br.com.riseedit.color
 
 import android.graphics.Bitmap
-import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,7 +25,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,12 +33,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import br.com.riseedit.core.Clip
 import br.com.riseedit.core.color.Meters
 import br.com.riseedit.designsystem.ChannelChips
 import kotlin.math.cos
@@ -48,7 +44,6 @@ import kotlin.math.ln
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
@@ -69,89 +64,26 @@ object Scopes {
     const val MIN_W = 128f
     const val MAX_W = 300f
     const val SAMPLE_W = 192
-    const val PLAY_INTERVAL_MS = 100L // ~10 fps while playing
+    const val SAMPLE_INTERVAL_MS = 100L
 }
 
-/**
- * Translucent scope in a corner of the preview. Source = already-colored frame: paused → the
- * PausedColorRenderer output (export shader); playing or no overlay → small decoded frame colored
- * by the CPU mirror at [Clip.colorAt], async ~10 fps, latest wins, never on the UI thread.
- */
+/** Measures the processed frame in the preview surface, including while paused. */
 @Composable
-// detekt: source selection (paused bitmap vs retriever) per scope mode.
-@Suppress("CyclomaticComplexMethod", "LongMethod")
-fun ScopesOverlay(
-    clip: Clip,
-    sourceMs: () -> Long,
-    playing: Boolean,
-    modifier: Modifier = Modifier
-) {
+internal fun ScopesOverlay(capture: (Int) -> Bitmap?, modifier: Modifier = Modifier) {
     if (!Scopes.visible) return
-    val context = LocalContext.current
+    val captureFrame by rememberUpdatedState(capture)
     var image by remember { mutableStateOf<ImageBitmap?>(null) }
-    val currentClip by rememberUpdatedState(clip)
-    val currentSource by rememberUpdatedState(sourceMs)
     val kind = Scopes.kind
-    LaunchedEffect(playing, kind, clip.effectiveUri(true)) {
-        Log.i(TAG, "scopes ${kind.name} ${if (playing) "playing ~10fps" else "paused"}")
-        if (playing) {
-            var frames = 0
-            var since = System.currentTimeMillis()
-            while (isActive) {
-                val t0 = System.currentTimeMillis()
-                val c = currentClip
-                val ms = currentSource()
-                val out = withContext(Dispatchers.Default) {
-                    grab(context, c.effectiveUri(true), ms, Scopes.SAMPLE_W)?.let {
-                        colorCpu(it, c, ms)
-                    }?.let { renderScope(kind, it) }
-                }
-                if (out != null) {
-                    image = out.asImageBitmap()
-                    frames++
-                }
-                if (t0 - since >
-                    3000
-                ) {
-                    Log.d(TAG, "scopes rate ${frames * 1000 / (t0 - since)}fps")
-                    frames = 0
-                    since =
-                        t0
-                }
-                delay(
-                    (Scopes.PLAY_INTERVAL_MS - (System.currentTimeMillis() - t0)).coerceAtLeast(10)
-                )
+    LaunchedEffect(kind) {
+        while (isActive) {
+            captureFrame(Scopes.SAMPLE_W)?.let { frame ->
+                image = withContext(Dispatchers.Default) { renderScope(kind, frame) }.asImageBitmap()
             }
-        } else {
-            snapshotFlow {
-                Triple(ColorLive.scopeFrame.value, currentSource(), currentClip)
-            }.collectLatest { (shaded, ms, c) ->
-                delay(60)
-                val t0 = System.nanoTime()
-                val out = withContext(Dispatchers.Default) {
-                    val src = if (shaded != null &&
-                        ColorLive.overlayActive
-                    ) {
-                        shaded.scaledTo(Scopes.SAMPLE_W)
-                    } else {
-                        grab(context, c.effectiveUri(true), ms, Scopes.SAMPLE_W)?.let {
-                            colorCpu(it, c, ms)
-                        }
-                    }
-                    src?.let { renderScope(kind, it) }
-                }
-                if (out != null) image = out.asImageBitmap()
-                Log.d(
-                    TAG,
-                    "scope ${kind.name} paused src=${if (shaded != null && ColorLive.overlayActive) "shader" else "cpu"} in ${(System.nanoTime() - t0) / 1_000_000}ms"
-                )
-            }
+            delay(Scopes.SAMPLE_INTERVAL_MS)
         }
     }
     ScopesBox(image, kind, modifier)
 }
-
-private const val TAG = PausedColorRenderer.TAG
 
 /** Stateless box (also Paparazzi): scope image, scope chips, resize handle. */
 @Composable
@@ -201,28 +133,6 @@ fun ScopesBox(image: ImageBitmap?, kind: ScopeKind, modifier: Modifier = Modifie
             )
         }
     }
-}
-
-private fun Bitmap.scaledTo(w: Int): Bitmap = if (width <=
-    w
-) {
-    this
-} else {
-    Bitmap.createScaledBitmap(this, w, (height * w / width).coerceAtLeast(1), true)
-}
-
-/** CPU mirror (adjust + grade at [ms]) over a small frame. */
-private fun colorCpu(frame: Bitmap, clip: Clip, ms: Long): Bitmap {
-    val f = frame.scaledTo(Scopes.SAMPLE_W)
-    val (a, g) = clip.colorAt(ms)
-    val px = IntArray(f.width * f.height)
-    f.getPixels(px, 0, f.width, 0, 0, f.width, f.height)
-    if (!a.isNeutral ||
-        !g.isIdentity
-    ) {
-        for (i in px.indices) px[i] = GradeLuts.applyFull(a, g, px[i])
-    }
-    return Bitmap.createBitmap(px, f.width, f.height, Bitmap.Config.ARGB_8888)
 }
 
 /** Draws [kind] for [frame] into a bitmap (pure CPU, testable). */

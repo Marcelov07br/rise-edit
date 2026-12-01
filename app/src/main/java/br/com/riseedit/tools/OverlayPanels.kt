@@ -51,7 +51,7 @@ internal fun OverlayBlendPanel(vm: EditorViewModel, state: EditorState) = withOv
     }
     Text(
         "Clarear some com o preto, Escurecer some com o branco, Chroma remove o verde. " +
-            "Resultado exato na prévia Fiel e na exportação.",
+            "A prévia usa miniaturas. A composição completa é aplicada na exportação.",
         style = MaterialTheme.typography.bodySmall
     )
 }

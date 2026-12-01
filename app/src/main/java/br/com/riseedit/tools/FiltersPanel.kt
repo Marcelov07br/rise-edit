@@ -52,7 +52,7 @@ import br.com.riseedit.RiseMuted
 import br.com.riseedit.RiseOutline
 import br.com.riseedit.RiseSurfaceHigh
 import br.com.riseedit.RiseWhite
-import br.com.riseedit.color.PausedColorRenderer
+import br.com.riseedit.color.FilterThumbnailRenderer
 import br.com.riseedit.color.grab
 import br.com.riseedit.core.ColorAdjust
 import br.com.riseedit.core.ColorAdjustMath
@@ -74,7 +74,7 @@ private object FilterThumbCache {
 
 /**
  * Filtros (CapCut-like): horizontal carousel of boxes, each showing the clip's current frame with the
- * filter applied by the export shader ([PausedColorRenderer.thumbnails] → ColorPass), ~160px,
+ * filter applied by the export shader ([FilterThumbnailRenderer.thumbnails] → ColorPass), ~160px,
  * generated off the main thread and cached. Fallback: built-in sample colored by the CPU mirror.
  */
 @Composable
@@ -114,7 +114,7 @@ internal fun FiltersPanel(vm: EditorViewModel, state: EditorState) {
         if (thumbsState.value != null) return@LaunchedEffect
         val frame = withContext(Dispatchers.IO) { grab(context, uri, sourceMs, THUMB_PX) }
         val rendered = frame?.let { f ->
-            PausedColorRenderer.thumbnails(f, presets.map(::lookOf), grade)
+            FilterThumbnailRenderer.thumbnails(f, presets.map(::lookOf), grade)
         }
         val map = if (rendered != null) {
             presets.zip(rendered).associate { (p, b) -> p.id to b.asImageBitmap() }

@@ -13,8 +13,7 @@ import kotlin.math.min
 
 internal fun buildOverlaySequences(
     project: Project,
-    overlays: List<VideoOverlay>,
-    preview: Boolean
+    overlays: List<VideoOverlay>
 ): List<EditedMediaItemSequence> = overlays.map { overlay ->
     val clip = overlay.clip
     val sequence = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO))
@@ -25,7 +24,7 @@ internal fun buildOverlaySequences(
     val durationMs = min(clip.durationMs, availableMs)
     val endMs = clip.sourceAt(durationMs)
     val media = MediaItem.Builder()
-        .setUri(clip.effectiveUri(preview && project.useProxies))
+        .setUri(clip.effectiveUri())
         .setClippingConfiguration(
             MediaItem.ClippingConfiguration.Builder()
                 .setStartPositionMs(clip.startMs)

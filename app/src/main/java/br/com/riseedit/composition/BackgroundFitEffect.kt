@@ -14,11 +14,15 @@ import androidx.media3.effect.GlShaderProgram
 import br.com.riseedit.core.BackgroundKind
 import br.com.riseedit.core.FrameBackground
 import br.com.riseedit.core.FrameFormat
+import br.com.riseedit.core.Orientation
+import br.com.riseedit.core.TransformKeyframe
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * 0.24.0 Formato → Fundo: fits each frame into [ratio] (like Presentation LAYOUT_SCALE_TO_FIT)
  * and fills the bars with a solid color or a blurred, cover-scaled copy of the same frame.
- * One pass; the blur is a 2-ring Poisson-ish disc (24 taps) over the frame's own texture.
+ * One pass; the blur samples a 24-tap disc over the frame's own texture.
  */
 internal class BackgroundFitEffect(
     private val ratio: Float,
@@ -32,17 +36,7 @@ internal class BackgroundFitEffect(
         private val bg: FrameBackground,
         useHdr: Boolean
     ) : BaseGlShaderProgram(useHdr, 1) {
-        private val program = try {
-            GlProgram(VERTEX, FRAGMENT).apply {
-                setBufferAttribute(
-                    "aFramePosition",
-                    GlUtil.getNormalizedCoordinateBounds(),
-                    GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE
-                )
-            }
-        } catch (error: GlUtil.GlException) {
-            throw VideoFrameProcessingException(error)
-        }
+        private val pass = BackgroundFitPass()
         private var rect = floatArrayOf(0f, 0f, 1f, 1f)
 
         override fun configure(inputWidth: Int, inputHeight: Int): Size {
@@ -53,23 +47,7 @@ internal class BackgroundFitEffect(
 
         override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
             try {
-                program.use()
-                program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
-                program.setFloatsUniform("uRect", rect)
-                program.setFloatUniform("uMode", if (bg.kind == BackgroundKind.BLUR) 1f else 0f)
-                val c = bg.color
-                program.setFloatsUniform(
-                    "uColor",
-                    floatArrayOf(
-                        (c shr 16 and 0xFF) / 255f,
-                        (c shr 8 and 0xFF) / 255f,
-                        (c and 0xFF) / 255f
-                    )
-                )
-                program.setFloatUniform("uBlur", 0.01f + 0.07f * bg.blur.coerceIn(0f, 1f))
-                program.setFloatUniform("uDim", bg.dim.coerceIn(0f, 1f))
-                program.bindAttributesAndUniforms()
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                pass.draw(inputTexId, rect, bg)
             } catch (error: GlUtil.GlException) {
                 throw VideoFrameProcessingException(error, presentationTimeUs)
             }
@@ -78,14 +56,83 @@ internal class BackgroundFitEffect(
         override fun release() {
             super.release()
             try {
-                program.delete()
+                pass.release()
             } catch (error: GlUtil.GlException) {
                 throw VideoFrameProcessingException(error)
             }
         }
     }
+}
+
+/** Foreground geometry in source coordinates, used by the preview's editable canvas. */
+internal data class FramePlacement(
+    val sourceAspect: Float,
+    val orientation: Orientation,
+    val transform: TransformKeyframe,
+    val gain: Float
+)
+
+/** The same FIT background shader is used by the export and the editable preview canvas. */
+internal class BackgroundFitPass {
+    private val program = try {
+        GlProgram(VERTEX, FRAGMENT).apply {
+            setBufferAttribute(
+                "aFramePosition",
+                GlUtil.getNormalizedCoordinateBounds(),
+                GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE
+            )
+        }
+    } catch (error: GlUtil.GlException) {
+        throw VideoFrameProcessingException(error)
+    }
+
+    fun draw(
+        inputTexId: Int,
+        rect: FloatArray,
+        bg: FrameBackground,
+        placement: FramePlacement? = null
+    ) {
+        program.use()
+        program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+        program.setFloatsUniform("uRect", rect)
+        setPlacement(placement)
+        program.setFloatUniform("uMode", if (bg.kind == BackgroundKind.BLUR) 1f else 0f)
+        val c = if (bg.kind == BackgroundKind.BLACK) 0 else bg.color
+        program.setFloatsUniform(
+            "uColor",
+            floatArrayOf((c shr 16 and 0xFF) / 255f, (c shr 8 and 0xFF) / 255f, (c and 0xFF) / 255f)
+        )
+        program.setFloatUniform("uBlur", 0.01f + 0.07f * bg.blur.coerceIn(0f, 1f))
+        program.setFloatUniform("uDim", bg.dim.coerceIn(0f, 1f))
+        program.bindAttributesAndUniforms()
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    private fun setPlacement(placement: FramePlacement?) {
+        if (placement == null) {
+            program.setFloatsUniform("uTransform", IDENTITY_TRANSFORM)
+            program.setFloatsUniform("uScaleAspectOpacity", IDENTITY_SCALE)
+            program.setFloatUniform("uGain", 1f)
+            return
+        }
+        val (aspect, orientation, key, gain) = placement
+        val angle = Math.toRadians((key.rotation + orientation.rotationDegrees).toDouble())
+        val inverse = 1f / key.scale.coerceAtLeast(0.001f)
+        val sx = if (orientation.flipHorizontal) -inverse else inverse
+        val sy = if (orientation.flipVertical) -inverse else inverse
+        program.setFloatsUniform(
+            "uTransform",
+            floatArrayOf(key.x * 0.5f, key.y * 0.5f, cos(angle).toFloat(), sin(angle).toFloat())
+        )
+        program.setFloatsUniform("uScaleAspectOpacity", floatArrayOf(sx, sy, aspect, key.opacity))
+        program.setFloatUniform("uGain", gain)
+    }
+
+    fun release() = program.delete()
 
     private companion object {
+        val IDENTITY_TRANSFORM = floatArrayOf(0f, 0f, 1f, 0f)
+        val IDENTITY_SCALE = floatArrayOf(1f, 1f, 1f, 1f)
         const val VERTEX = """
 attribute vec4 aFramePosition;
 varying vec2 vTex;
@@ -102,16 +149,13 @@ uniform float uMode; // 0 color, 1 blur
 uniform vec3 uColor;
 uniform float uBlur;
 uniform float uDim;
+uniform vec4 uTransform; // translation in source fractions, cosine, sine
+uniform vec4 uScaleAspectOpacity;
+uniform float uGain;
 varying vec2 vTex;
-void main() {
-  vec2 local = (vTex - uRect.xy) / uRect.zw;
-  if (local.x >= 0.0 && local.x <= 1.0 && local.y >= 0.0 && local.y <= 1.0) {
-    gl_FragColor = texture2D(uTexSampler, local);
-    return;
-  }
+vec3 background() {
   if (uMode < 0.5) {
-    gl_FragColor = vec4(uColor, 1.0);
-    return;
+    return uColor;
   }
   // Cover-scale: the content fills the whole canvas (crop), then blur.
   vec2 uv = 0.5 + (vTex - 0.5) * min(uRect.z, uRect.w) / uRect.zw;
@@ -126,7 +170,20 @@ void main() {
       total += 1.0;
     }
   }
-  gl_FragColor = vec4(sum / total * (1.0 - uDim), 1.0);
+  return sum / total * (1.0 - uDim) * uGain;
+}
+void main() {
+  vec2 d = (vTex - uRect.xy) / uRect.zw - 0.5 - uTransform.xy;
+  float c = uTransform.z, s = uTransform.w, aspect = uScaleAspectOpacity.z;
+  vec2 local = 0.5 + vec2(c*d.x + s*d.y/aspect, -s*d.x*aspect + c*d.y) * uScaleAspectOpacity.xy;
+  if (local.x >= 0.0 && local.x <= 1.0 && local.y >= 0.0 && local.y <= 1.0) {
+    vec4 video = texture2D(uTexSampler, local);
+    video.rgb *= uGain;
+    float opacity = uScaleAspectOpacity.w;
+    gl_FragColor = opacity >= 1.0 ? video : vec4(mix(background(), video.rgb, opacity), 1.0);
+    return;
+  }
+  gl_FragColor = vec4(background(), 1.0);
 }
 """
     }

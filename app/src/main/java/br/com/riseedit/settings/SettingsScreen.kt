@@ -54,7 +54,6 @@ import br.com.riseedit.designsystem.RiseDropdown
 import br.com.riseedit.designsystem.RiseToggle
 import br.com.riseedit.designsystem.SegmentedTabs
 import br.com.riseedit.designsystem.riseSafeArea
-import br.com.riseedit.preview.PreviewQuality
 
 enum class SettingsSection(val label: String) {
     UPDATES("Atualizações"),
@@ -222,7 +221,6 @@ private fun label(v: Any?): String = when (v) {
     is br.com.riseedit.core.FrameRateChoice -> v.label
     is VideoCodec -> v.label
     is Quality -> v.label
-    is PreviewQuality -> v.label
     is ThumbDensity -> v.label
     is br.com.riseedit.core.ProxyResolution -> v.label
     is br.com.riseedit.core.ProxyCodec -> v.label
@@ -375,15 +373,6 @@ private fun Preview(
     info: SettingsInfo,
     actions: SettingsActions
 ) {
-    Group("Prévia") {
-        Pair2(
-            "Prévia padrão" to
-                Triple(PreviewQuality.entries, s.previewQuality) { v: PreviewQuality ->
-                    onChange { it.copy(previewQuality = v) }
-                },
-            text = ::label
-        )
-    }
     Group("Proxies") {
         Toggle(
             "Proxies automáticos para mídia pesada",

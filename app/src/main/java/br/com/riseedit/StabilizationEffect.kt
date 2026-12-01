@@ -129,7 +129,7 @@ private fun staticResolver(
         MotionSmoother.corrections(analysis, clip.stabilization, clip.startMs, clip.endMs)
     val warpAmount = clip.stabilization.warpAmount
     return { us ->
-        // Media3 1.9.0: CompositionPlayer shifts buffers by offsetToCompositionTimeUs
+        // Media3 1.9.0: Transformer shifts buffers by offsetToCompositionTimeUs
         // (SequenceRenderersFactory) and Transformer by totalDurationUs (SequenceAssetLoader):
         // per-item effects see composition time, so subtract the clip's timeline start.
         val sourceTime = clip.sourceAt(us / 1000 - timelineStartMs)

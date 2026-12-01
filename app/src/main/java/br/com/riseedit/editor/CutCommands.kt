@@ -82,7 +82,7 @@ internal class CutCommands(
         }
     }
 
-    /** 0.21: speed curve baked into step points (official SpeedProvider in Fiel/export). */
+    /** 0.21: speed curve baked into step points (official SpeedProvider in export). */
     fun speedCurve(knots: List<br.com.riseedit.core.editing.SpeedCurve.Knot>) {
         val state = document.current
         val clip = state.project.clips.getOrNull(state.selected) ?: return

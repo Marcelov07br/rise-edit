@@ -61,11 +61,11 @@ internal object ColorTools {
     /** Qualifier "ver máscara" (mirrors ColorLive.showMask for Compose). */
     var showMask by mutableStateOf(false)
 
-    fun setMask(on: Boolean, player: androidx.media3.common.Player?) {
+    fun setMask(on: Boolean) {
         showMask = on
         br.com.riseedit.color.ColorLive.showMask = on
         android.util.Log.i("RiseColor", "qualifier mask view=$on")
-        br.com.riseedit.redrawColor(player)
+        br.com.riseedit.color.ColorLive.invalidate()
     }
 }
 

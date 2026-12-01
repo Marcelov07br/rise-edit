@@ -16,6 +16,13 @@ class FrameFormatTest {
         assertArrayEquals(floatArrayOf(0f, (1 - 1080f / 3414) / 2, 1f, 1080f / 3414), r, 1e-5f)
     }
 
+    @Test fun previewFitContainsAndFillCoversTheCanvas() {
+        assertEquals(1f to 0.5f, FrameFormat.previewContentSize(2f, 1f, ScaleMode.FIT))
+        assertEquals(2f to 1f, FrameFormat.previewContentSize(2f, 1f, ScaleMode.FILL))
+        assertEquals(0.5f to 1f, FrameFormat.previewContentSize(0.5f, 1f, ScaleMode.FIT))
+        assertEquals(1f to 2f, FrameFormat.previewContentSize(0.5f, 1f, ScaleMode.FILL))
+    }
+
     @Test fun reframeClampsInsideFrame() {
         val s = 16f / 9f
         val o = 9f / 16f

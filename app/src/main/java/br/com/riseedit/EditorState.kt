@@ -3,7 +3,6 @@ package br.com.riseedit
 import br.com.riseedit.core.MediaFault
 import br.com.riseedit.core.Project
 import br.com.riseedit.core.Selection
-import br.com.riseedit.preview.PreviewQuality
 
 data class EditorState(
     val project: Project = Project(),
@@ -22,10 +21,6 @@ data class EditorState(
     val selectionId: String? = null,
     val comparing: Boolean = false,
     val muted: Boolean = false,
-    val previewQuality: PreviewQuality = PreviewQuality.Fast,
-    val previewRequested: PreviewQuality =
-        br.com.riseedit.settings.SettingsStore.current.previewQuality,
-    val previewDegraded: String? = null,
     val previewGeneration: Int = 0,
     val previewFault: MediaFault? = null,
     val missingMedia: List<br.com.riseedit.core.MissingMedia> = emptyList(),

@@ -24,15 +24,14 @@ import br.com.riseedit.core.Project
 
 internal fun buildMainSequence(
     project: Project,
-    analyses: Map<String, MotionAnalysis>,
-    preview: Boolean
+    analyses: Map<String, MotionAnalysis>
 ): EditedMediaItemSequence {
     var offsetMs = 0L
     val items = project.clips.map { clip ->
-        val effects = buildClipEffects(clip, analyses, offsetMs, preview)
+        val effects = buildClipEffects(clip, analyses, offsetMs)
         offsetMs += clip.durationMs
         val media = MediaItem.Builder()
-            .setUri(clip.effectiveUri(preview && project.useProxies))
+            .setUri(clip.effectiveUri())
             .setClippingConfiguration(
                 MediaItem.ClippingConfiguration.Builder()
                     .setStartPositionMs(clip.startMs)
@@ -63,8 +62,7 @@ internal fun buildMainSequence(
 private fun buildClipEffects(
     clip: Clip,
     analyses: Map<String, MotionAnalysis>,
-    offsetMs: Long,
-    preview: Boolean
+    offsetMs: Long
 ): List<Effect> = buildList {
     if (clip.stabilization.enabled) {
         val analysis = requireNotNull(analyses[clip.uri]) {
@@ -73,8 +71,7 @@ private fun buildClipEffects(
         add(StabilizationEffect(clip, analysis, offsetMs))
     }
     add(ClipTransform(clip, offsetMs))
-    ColorAdjustEffect(clip, offsetMs, preview)
-        .takeUnless { it.neutral && !preview }?.let(::add)
+    ColorAdjustEffect(clip, offsetMs).takeUnless { it.neutral }?.let(::add)
     add(ClipColor(clip, offsetMs))
 }
 

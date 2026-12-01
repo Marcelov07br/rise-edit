@@ -11,6 +11,7 @@ internal class PreviewPlayerEvents(
     private val isCurrent: () -> Boolean,
     private val onError: (PlaybackException) -> Unit,
     private val onFrame: () -> Unit,
+    private val onSurface: () -> Unit,
     private val onPlaying: () -> Unit,
     private val onTransition: () -> Unit
 ) : Player.Listener {
@@ -20,6 +21,10 @@ internal class PreviewPlayerEvents(
 
     override fun onRenderedFirstFrame() {
         if (isCurrent()) onFrame()
+    }
+
+    override fun onSurfaceSizeChanged(width: Int, height: Int) {
+        if (isCurrent() && width > 0 && height > 0) onSurface()
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {

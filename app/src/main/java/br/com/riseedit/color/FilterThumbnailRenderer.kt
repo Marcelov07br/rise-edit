@@ -19,12 +19,8 @@ import java.util.concurrent.Executors
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 
-/**
- * Paused fast preview: the current frame is decoded once (bitmap) and re-colored here with the
- * exact export shader ([ColorPass]) in an offscreen EGL context, then read back. No player seek,
- * so it updates on every slider/curve change even when ExoPlayer would drop a same-position seek.
- */
-internal object PausedColorRenderer {
+/** Applies the export color shader to thumbnails in an offscreen EGL context. */
+internal object FilterThumbnailRenderer {
     const val TAG = "RiseColor"
     private val dispatcher = Executors.newSingleThreadExecutor {
         Thread(it, "RiseColorGl")
@@ -33,142 +29,6 @@ internal object PausedColorRenderer {
     private var context: EGLContext = EGL14.EGL_NO_CONTEXT
     private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var pass: ColorPass? = null
-    private var srcTex = 0
-    private var fbo = 0
-    private var outTex = 0
-    private var fbo2 = 0
-    private var outTex2 = 0
-    private var width = 0
-    private var height = 0
-    private var buffer: ByteBuffer? = null
-
-    /** Last uploaded ORIGINAL paused frame (qualifier eyedropper samples it). */
-    @Volatile var source: Bitmap? = null
-        private set
-
-    /** Uploads the decoded paused frame (returns false if GL is unavailable). */
-    suspend fun setFrame(frame: Bitmap): Boolean = withContext(dispatcher) {
-        try {
-            ensureGl()
-            val t0 = System.nanoTime()
-            if (srcTex == 0) srcTex = genTexture()
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex)
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, frame, 0)
-            if (frame.width != width || frame.height != height) {
-                width = frame.width
-                height = frame.height
-                if (outTex == 0) outTex = genTexture()
-                if (fbo == 0) fbo = IntArray(1).also { GLES20.glGenFramebuffers(1, it, 0) }[0]
-                if (outTex2 == 0) outTex2 = genTexture()
-                if (fbo2 == 0) fbo2 = IntArray(1).also { GLES20.glGenFramebuffers(1, it, 0) }[0]
-                attach(fbo, outTex)
-                attach(fbo2, outTex2)
-                buffer =
-                    ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
-            }
-            source = frame
-            Log.d(
-                TAG,
-                "frame uploaded ${width}x$height in ${(System.nanoTime() - t0) / 1_000_000}ms"
-            )
-            true
-        } catch (error: Throwable) {
-            Log.w(TAG, "setFrame failed", error)
-            false
-        }
-    }
-
-    /** (Re)allocates [tex] at width×height and binds it as the color target of [fb]. */
-    private fun attach(fb: Int, tex: Int) {
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
-        GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D,
-            0,
-            GLES20.GL_RGBA,
-            width,
-            height,
-            0,
-            GLES20.GL_RGBA,
-            GLES20.GL_UNSIGNED_BYTE,
-            null
-        )
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fb)
-        GLES20.glFramebufferTexture2D(
-            GLES20.GL_FRAMEBUFFER,
-            GLES20.GL_COLOR_ATTACHMENT0,
-            GLES20.GL_TEXTURE_2D,
-            tex,
-            0
-        )
-    }
-
-    /**
-     * Renders the uploaded frame with [adjust]/[grade] (take color), then each adjustment layer
-     * pass bottom→top (ping-pong between two FBOs, same ColorPass); null on failure.
-     */
-    suspend fun render(
-        adjust: ColorAdjust,
-        grade: ColorGrade,
-        bypass: Boolean,
-        layers: List<br.com.riseedit.core.AdjustmentPass> = emptyList()
-    ): Bitmap? = withContext(dispatcher) {
-        try {
-            val p = pass ?: return@withContext null
-            val buf = buffer ?: return@withContext null
-            val t0 = System.nanoTime()
-            val aspect = width.toFloat() / height
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
-            GLES20.glViewport(0, 0, width, height)
-            p.draw(
-                srcTex,
-                adjust,
-                grade,
-                bypass,
-                aspect = aspect,
-                flipY = true,
-                showMask = ColorLive.showMask,
-                maskView = ColorLive.maskViewClip
-            )
-            if (!bypass) {
-                val targets = listOf(fbo to outTex, fbo2 to outTex2)
-                layers.forEachIndexed { i, l ->
-                    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targets[(i + 1) % 2].first)
-                    p.draw(
-                        targets[i % 2].second,
-                        l.adjust,
-                        l.grade,
-                        false,
-                        aspect = aspect,
-                        flipY = true,
-                        amount = l.opacity,
-                        maskView =
-                        ColorLive.maskViewLayer == l.layerId
-                    )
-                }
-                if (layers.isNotEmpty()) {
-                    Log.d(
-                        TAG,
-                        "paused: ${layers.size} adjustment layer pass(es)"
-                    )
-                }
-            }
-            buf.rewind()
-            GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
-            buf.rewind()
-            val out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            out.copyPixelsFromBuffer(buf)
-            Log.d(
-                TAG,
-                "render ${(System.nanoTime() - t0) / 1_000_000}ms bypass=$bypass " +
-                    "neutral=${adjust.isNeutral && grade.isIdentity}"
-            )
-            out
-        } catch (error: Throwable) {
-            Log.w(TAG, "render failed", error)
-            null
-        }
-    }
-
     private var thumbSrc = 0
     private var thumbOut = 0
     private var thumbFbo = 0
@@ -177,7 +37,7 @@ internal object PausedColorRenderer {
 
     /**
      * Filter thumbnails: renders [frame] (small, ~160px) once per entry of [looks] with the same
-     * [ColorPass] as export/overlay, on separate textures so the paused overlay frame is untouched.
+     * [ColorPass] as export.
      */
     // detekt: linear GL setup + render loop on the GL thread.
     @Suppress("LongMethod")

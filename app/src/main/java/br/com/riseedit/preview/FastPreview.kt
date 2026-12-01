@@ -6,6 +6,7 @@ import android.content.Context
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.VideoFrameProcessor
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.ScrubbingModeParameters
 import androidx.media3.exoplayer.SeekParameters
@@ -15,28 +16,28 @@ import androidx.media3.exoplayer.source.SilenceMediaSource
 import br.com.riseedit.core.MediaFault
 import br.com.riseedit.core.MotionAnalysis
 import br.com.riseedit.core.Project
+import br.com.riseedit.core.TransformKeyframe
 import br.com.riseedit.media.FrameCompat
 import kotlin.math.min
 
 /** Decodes the existing original/proxy track. A renderer size limit cannot turn it into a 480p decode. */
 internal class FastPreview(
     context: Context,
-    stages: Set<PreviewEffectStage> = PreviewEffectStage.entries.toSet()
+    private val stages: Set<PreviewEffectStage> = PreviewEffectStage.entries.toSet()
 ) {
     private val renderState = PreviewRenderState()
-    private val frameProcessor = FrameCompat.factory()
-    val usesFrameCompat get() = frameProcessor != null
+    val usesFrameCompat = FrameCompat.tolerant
+    val rendersCanvas get() = PreviewEffectStage.Canvas in stages
     val player: ExoPlayer = createPlayer(context, stages)
+    private val replay = PreviewFrameReplay()
     private val sources = DefaultMediaSourceFactory(context)
     private val audioLayers = FastAudioLayers(context)
     private var timeline = PreviewTimeline(emptyList())
     private var projectId: String? = null
     private var slots = emptyList<PreviewSlot>()
-    private var faults = emptyMap<String, MediaFault>()
     private var atEnd = false
     private var changingPlaylist = false
     val currentIndex: Int get() = player.currentMediaItemIndex
-    val fault: MediaFault? get() = timeline.clips.getOrNull(currentIndex)?.let { faults[it.id] }
     val positionMs: Long get() = if (atEnd && !player.playWhenReady) {
         timeline.durationMs
     } else {
@@ -66,7 +67,12 @@ internal class FastPreview(
         } else {
             ExoPlayer.Builder(
                 context,
-                PreviewRenderersFactory(context, frameProcessor, renderState, stages)
+                PreviewRenderersFactory(
+                    context,
+                    FrameCompat.previewFactory(usesFrameCompat),
+                    renderState,
+                    stages
+                )
             )
         }
         return builder.build().apply {
@@ -94,7 +100,6 @@ internal class FastPreview(
         val projectChanged = projectId != project.id
         timeline = PreviewTimeline(project.clips)
         projectId = project.id
-        faults = newFaults
         audioLayers.update(project)
         slots = project.clips.map { clip ->
             PreviewSlot(
@@ -106,8 +111,12 @@ internal class FastPreview(
                 if (clip.id in newFaults) clip.durationMs else null
             )
         }
-        renderState.update(timeline, slots, analyses, project.adjustmentLayers)
+        renderState.update(
+            timeline, slots, analyses, project.adjustmentLayers, project.aspectRatio, project.background
+        )
+        requestRedraw()
         if (projectChanged || previousSlots != slots) {
+            if (projectChanged || previousSlots.getOrNull(previousIndex) !in slots) replay.invalidate()
             changingPlaylist = true
             try {
                 updatePlaylist(projectChanged, previousSlots, positionMs)
@@ -140,7 +149,7 @@ internal class FastPreview(
     ) {
         if (slots.isEmpty()) {
             player.clearMediaItems()
-            player.stop()
+            stop()
             atEnd = false
             return
         }
@@ -188,7 +197,22 @@ internal class FastPreview(
         val index = timeline.indexAt(bounded)
         if (index < 0) return
         atEnd = bounded == timeline.durationMs
-        player.seekTo(index, seekPosition(index, bounded))
+        val target = seekPosition(index, bounded)
+        if (index != currentIndex || target != player.currentPosition) replay.invalidate()
+        player.seekTo(index, target)
+    }
+
+    fun stop() {
+        replay.invalidate()
+        player.stop()
+    }
+
+    fun frameRendered() = replay.rendered()
+
+    fun requestRedraw() = replay.request()
+
+    fun setTransformDraft(clipId: String?, transform: TransformKeyframe?) {
+        if (renderState.setDraft(projectId, clipId, transform)) requestRedraw()
     }
 
     private fun seekPosition(index: Int, globalMs: Long): Long {
@@ -207,6 +231,7 @@ internal class FastPreview(
 
     fun tick(muted: Boolean) {
         if (changingPlaylist) return
+        replayIfPaused()
         val index = currentIndex
         val clip = timeline.clips.getOrNull(index) ?: return
         val unavailable = slots.getOrNull(index)?.unavailable ?: return
@@ -217,7 +242,7 @@ internal class FastPreview(
                 player.currentPosition
         }
         val speed = if (unavailable) 1f else clip.speedAt(source).toFloat()
-        // Curves are sampled every 50 ms; faithful preview/export apply their precise timestamps.
+        // Curves are sampled at the playback tick; export applies their precise timestamps.
         // ExoPlayer's Sonic caps at 8×; export applies the real value (up to 10×).
         val live = speed.coerceAtMost(PREVIEW_MAX_SPEED)
         val pitch = if (clip.keepPitch) 1f else live
@@ -251,6 +276,14 @@ internal class FastPreview(
         }
         if (player.volume != volume) player.volume = volume
         audioLayers.tick(positionMs, player.isPlaying, muted)
+    }
+
+    private fun replayIfPaused() {
+        val state = player.playbackState
+        val paused = state == Player.STATE_ENDED || (state == Player.STATE_READY && !player.playWhenReady)
+        val canReplay = stages.isNotEmpty() && paused && !player.isScrubbingModeEnabled &&
+            player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+        if (replay.consume(canReplay)) player.setVideoEffects(VideoFrameProcessor.REDRAW)
     }
     fun release() {
         audioLayers.release()

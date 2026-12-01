@@ -43,7 +43,6 @@ import br.com.riseedit.EditorViewModel
 import br.com.riseedit.color.ColorLive
 import br.com.riseedit.core.ColorAdjust
 import br.com.riseedit.designsystem.TileSlider
-import br.com.riseedit.redrawColor
 import br.com.riseedit.riseSpring
 
 private data class AdjustRow(
@@ -105,7 +104,7 @@ internal fun AdjustPanel(vm: EditorViewModel, state: EditorState) {
             ColorTools.vignetteCenter = null
             ColorTools.onVignetteCenter = null
             ColorTools.eyedropper = null
-            if (ColorTools.showMask) ColorTools.setMask(false, vm.player)
+            if (ColorTools.showMask) ColorTools.setMask(false)
         }
     }
     val times = clip.colorKeys.keys(tab.group()).map { it.timeMs }.filter(target::inRange)
@@ -151,7 +150,7 @@ internal fun AdjustPanel(vm: EditorViewModel, state: EditorState) {
                 }
             },
             showMask = ColorTools.showMask,
-            onMask = { ColorTools.setMask(!ColorTools.showMask, vm.player) }
+            onMask = { ColorTools.setMask(!ColorTools.showMask) }
         ),
         actions = AdjustActions(
             reset = vm::resetColor, copy = vm::copyAttributes, paste = vm::pasteAttributes,
@@ -169,7 +168,7 @@ internal fun AdjustPanel(vm: EditorViewModel, state: EditorState) {
                 null
             }
         ),
-        compare = { CompareHoldButton(vm, enabled = !a.isNeutral || !clip.grade.isIdentity) },
+        compare = { CompareHoldButton(enabled = !a.isNeutral || !clip.grade.isIdentity) },
         grade = { GradePanel(vm, state, target) },
         gradeActive = !shownGrade.isIdentity,
         keys = ColorKeyUi(
@@ -597,11 +596,18 @@ internal fun AdjustGrid(a: ColorAdjust, change: (ColorAdjust) -> Unit) {
 
 /** Hold to see the original (adjust + grade bypassed in preview only). */
 @Composable
-private fun CompareHoldButton(vm: EditorViewModel, enabled: Boolean) {
+private fun CompareHoldButton(enabled: Boolean) {
     var held by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(if (held) 0.96f else 1f, riseSpring(), label = "compare")
     val haptic = LocalHapticFeedback.current
-    DisposableEffect(Unit) { onDispose { ColorLive.holdOriginal = false } }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (ColorLive.holdOriginal) {
+                ColorLive.holdOriginal = false
+                ColorLive.invalidate()
+            }
+        }
+    }
     br.com.riseedit.designsystem.PanelIconButton(
         Icons.Rounded.Compare,
         if (held) "Original" else "Segure para comparar",
@@ -617,22 +623,14 @@ private fun CompareHoldButton(vm: EditorViewModel, enabled: Boolean) {
                     held = true
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     ColorLive.holdOriginal = true
-                    redrawPreview(vm.player)
+                    ColorLive.invalidate()
                     tryAwaitRelease()
                     held = false
                     ColorLive.holdOriginal = false
-                    redrawPreview(vm.player)
+                    ColorLive.invalidate()
                 })
             }
     ) {}
-}
-
-private fun redrawPreview(player: androidx.media3.common.Player?) {
-    if (player is androidx.media3.exoplayer.ExoPlayer) {
-        redrawColor(player)
-    } else if (player != null && !player.isPlaying) {
-        player.seekTo(player.currentPosition)
-    }
 }
 
 private val fades = listOf(0L to "Nenhuma", 300L to "Suave", 600L to "Média", 1000L to "Longa")

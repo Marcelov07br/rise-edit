@@ -9,7 +9,7 @@ import androidx.media3.common.util.GlUtil
 import br.com.riseedit.diagnostics.Diagnostics
 import br.com.riseedit.media.FrameCompat
 
-/** Session policy for recovery of the fast player's GL graph. */
+/** Session recovery policy for the preview's GL graph. */
 internal class FastPreviewRecovery(
     private val context: Context,
     private val onMessage: (String) -> Unit
@@ -17,26 +17,26 @@ internal class FastPreviewRecovery(
     var effects = PreviewEffectStage.entries.toSet()
         private set
 
-    fun recover(error: Exception, usesFrameCompat: Boolean?, restart: () -> Unit): Boolean {
+    fun recover(error: Exception, usesFrameCompat: Boolean, restart: () -> Unit): Boolean {
         if (effects.isEmpty() || !isEffectFailure(error)) return false
         val stage = PreviewEffectStage.fromError(error)
         val code = (error as? PlaybackException)?.errorCode
         if (code == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED &&
             stage == null &&
-            usesFrameCompat == false &&
+            !usesFrameCompat &&
             FrameCompat.isFrameRegistrationFailure(error)
         ) {
             FrameCompat.enable(context)
-            Diagnostics.log("prévia", "rápida: repetindo com registro compatível de quadros")
+            Diagnostics.log("prévia", "repetindo com registro compatível de quadros")
             restart()
             return true
         }
         val affected = if (stage == null) effects else setOf(stage)
         effects = effects - affected
         val labels = affected.joinToString { it.label }
-        Diagnostics.log("prévia", "rápida: recursos desativados ($labels)", error)
+        Diagnostics.log("prévia", "recursos desativados ($labels)", error)
         restart()
-        onMessage("Efeitos indisponíveis na prévia Rápida · $labels")
+        onMessage("Efeitos indisponíveis na prévia · $labels")
         return true
     }
 

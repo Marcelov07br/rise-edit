@@ -23,7 +23,7 @@ import br.com.riseedit.diagnostics.Diagnostics
 
 internal class PreviewRenderersFactory(
     context: Context,
-    private val frameProcessor: VideoFrameProcessor.Factory?,
+    private val frameProcessor: VideoFrameProcessor.Factory,
     private val renderState: PreviewRenderState,
     private val stages: Set<PreviewEffectStage>
 ) : DefaultRenderersFactory(context) {
@@ -51,7 +51,7 @@ internal class PreviewRenderersFactory(
 
 private class PreviewVideoRenderer(
     builder: MediaCodecVideoRenderer.Builder,
-    private val frameProcessor: VideoFrameProcessor.Factory?,
+    private val frameProcessor: VideoFrameProcessor.Factory,
     private val renderState: PreviewRenderState,
     private val stages: Set<PreviewEffectStage>
 ) : MediaCodecVideoRenderer(builder) {
@@ -70,10 +70,8 @@ private class PreviewVideoRenderer(
         context: Context,
         videoFrameReleaseControl: VideoFrameReleaseControl
     ): PlaybackVideoGraphWrapper {
-        val factory = frameProcessor
-            ?: return super.createPlaybackVideoGraphWrapper(context, videoFrameReleaseControl)
         return PlaybackVideoGraphWrapper.Builder(context, videoFrameReleaseControl)
-            .setVideoGraphFactory(SingleInputVideoGraph.Factory(factory))
+            .setVideoGraphFactory(SingleInputVideoGraph.Factory(frameProcessor))
             .setEnablePlaylistMode(true)
             .experimentalSetLateThresholdToDropInputUs(C.TIME_UNSET)
             .setClock(clock)
@@ -110,7 +108,7 @@ private class PreviewVideoRenderer(
         val key = StreamKey(outputStreamStartPositionUs, outputStreamOffsetUs)
         val stream = streams[key]?.let { it.stream ?: findStream(it.periodUid) }
         val effects = if (stream == null) {
-            Diagnostics.log("prévia", "rápida: trecho sem identificação no renderer")
+            Diagnostics.log("prévia", "trecho sem identificação no renderer")
             emptyList()
         } else {
             streams.keys.removeAll(streams.keys.takeWhile { it != key }.toSet())

@@ -9,7 +9,7 @@ import androidx.media3.effect.Presentation
 import br.com.riseedit.core.Project
 import br.com.riseedit.text.StyledTextOverlay
 
-internal fun buildOutputEffects(project: Project, preview: Boolean): List<Effect> = buildList {
+internal fun buildOutputEffects(project: Project): List<Effect> = buildList {
     if (project.aspectRatio > 0) {
         val fill = project.clips.firstOrNull()?.orientation?.scaleMode !=
             br.com.riseedit.core.ScaleMode.FIT
@@ -26,22 +26,15 @@ internal fun buildOutputEffects(project: Project, preview: Boolean): List<Effect
             )
         )
     }
-    add(Presentation.createForHeight(if (preview) 480 else project.export.height))
+    add(Presentation.createForHeight(project.export.height))
     // Camadas de ajuste: after composition (video + overlays), below texts.
     if (project.adjustmentLayers.any { !it.isNeutral }) {
-        add(
-            br.com.riseedit.color.AdjustmentLayersEffect.forComposition(
-                project.adjustmentLayers,
-                preview
-            )
-        )
+        add(br.com.riseedit.color.AdjustmentLayersEffect.forComposition(project.adjustmentLayers))
     }
     if (project.texts.isNotEmpty()) add(OverlayEffect(project.texts.map(::StyledTextOverlay)))
-    if (!preview) {
-        add(
-            FrameDropEffect.createDefaultFrameDropEffect(
-                br.com.riseedit.core.ExportPlan.effectiveFrameRate(project).toFloat()
-            )
+    add(
+        FrameDropEffect.createDefaultFrameDropEffect(
+            br.com.riseedit.core.ExportPlan.effectiveFrameRate(project).toFloat()
         )
-    }
+    )
 }

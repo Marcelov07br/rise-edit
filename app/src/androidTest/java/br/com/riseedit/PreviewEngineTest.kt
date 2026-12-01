@@ -20,14 +20,11 @@ import android.view.Surface
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline as MediaTimeline
-import androidx.media3.common.util.Size
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.transformer.CompositionPlayer
 import androidx.test.platform.app.InstrumentationRegistry
 import br.com.riseedit.core.*
 import br.com.riseedit.preview.PreviewEngine
-import br.com.riseedit.preview.PreviewQuality
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -56,10 +53,8 @@ class PreviewEngineTest {
         val project = Project(listOf(first, second))
         PreviewSession().use { session ->
             session.awaitFrame("Fast 720p first frame", 0) {
-                it.update(project, emptyMap(), emptyMap(), 0, PreviewQuality.Fast)
+                it.update(project, emptyMap(), emptyMap(), 0)
             }
-            assertEquals(PreviewQuality.Fast, onMain { session.engine.quality })
-            assertTrue(onMain { session.engine.player is ExoPlayer })
             assertEquals(2, onMain { session.engine.player.mediaItemCount })
             session.assertTimelineDuration(project.durationMs)
 
@@ -85,7 +80,7 @@ class PreviewEngineTest {
         val trimmed = next.trim(1_800, next.endMs)
         PreviewSession().use { session ->
             session.awaitFrame("Frame before changing the next clip", 0) {
-                it.update(project, emptyMap(), emptyMap(), 300, PreviewQuality.Fast)
+                it.update(project, emptyMap(), emptyMap(), 300)
             }
             onMain {
                 val engine = session.engine
@@ -110,7 +105,7 @@ class PreviewEngineTest {
         PreviewSession().use { session ->
             val project = Project(listOf(missingFirst, following))
             session.awaitFrame("Real frame after missing first slot", 1) {
-                it.update(project, emptyMap(), mapOf(missingFirst.id to MediaFault.AssetUnavailable(missingFirst.uri)), 0, PreviewQuality.Fast)
+                it.update(project, emptyMap(), mapOf(missingFirst.id to MediaFault.AssetUnavailable(missingFirst.uri)), 0)
                 it.togglePlay()
             }
             onMain { session.engine.pause() }
@@ -127,7 +122,7 @@ class PreviewEngineTest {
         val project = Project(listOf(first, middle, last))
         PreviewSession().use { session ->
             session.awaitFrame("Real frame before missing middle slot", 0) {
-                it.update(project, emptyMap(), mapOf(middle.id to MediaFault.AssetUnavailable(middle.uri)), 0, PreviewQuality.Fast)
+                it.update(project, emptyMap(), mapOf(middle.id to MediaFault.AssetUnavailable(middle.uri)), 0)
             }
             session.awaitFrame("Real frame after missing middle slot", 2) { it.togglePlay() }
             onMain { session.engine.pause() }
@@ -144,7 +139,7 @@ class PreviewEngineTest {
         PreviewSession().use { session ->
             val source = clip(uri, "720p scrub", 0, 3_000)
             session.awaitFrame("720p scrub initial frame", 0) {
-                it.update(Project(listOf(source)), emptyMap(), emptyMap(), 0, PreviewQuality.Fast)
+                it.update(Project(listOf(source)), emptyMap(), emptyMap(), 0)
             }
             onMain { session.engine.scrubbing(true) }
             val latency = listOf(100L, 2_400L, 700L, 1_800L, 300L, 2_600L, 1_300L, 900L).map { position ->
@@ -160,60 +155,20 @@ class PreviewEngineTest {
     }
 
     @Test
-    fun faithfulCompositionConstructionFailureFallsBackAndRetainsGlobalPosition() = withFixture { uri ->
-        val stabilized = clip(uri, "Analysis unavailable", 400, 2_400)
+    fun previewRendersWhileMotionAnalysisIsMissing() = withFixture { uri ->
+        val stabilized = clip(uri, "Analysis pending", 400, 2_400)
             .copy(stabilization = Stabilization(enabled = true))
         PreviewSession().use { session ->
-            // Empty analysis is a public composition precondition failure, not an injected player stub.
-            onMain { session.engine.update(Project(listOf(stabilized)), emptyMap(), emptyMap(), 450, PreviewQuality.Faithful) }
-            session.waitUntil("Faithful construction failure did not fall back") {
-                session.messages.any { it.isNotBlank() } && onMain { session.engine.quality == PreviewQuality.Fast }
+            session.awaitFrame("Frame while motion analysis is missing", 0) {
+                it.update(Project(listOf(stabilized)), emptyMap(), emptyMap(), 450)
             }
-            assertEquals(PreviewQuality.Fast, onMain { session.engine.quality })
-            assertTrue(onMain { session.engine.player is ExoPlayer })
             session.assertPosition(450, stabilized, 850)
-            assertTrue("Fallback needs an explanatory message", session.messages.any { it.isNotBlank() })
-            assertNotNull("Fallback must expose an explicit degraded state", onMain { session.engine.degraded })
-            session.awaitFrame("Real Fast frame after Faithful construction failure", 0) { it.seek(600) }
-            session.assertPosition(600, stabilized, 1_000)
             session.assertNoPlaybackErrors()
         }
     }
 
     @Test
-    fun playingFaithfulPreviewFallsBackOnMissingMediaPreflightAndContinues() = withFixture { uri ->
-        val first = clip(uri, "Faithful playing", 0, 3_000)
-        PreviewSession().use { session ->
-            session.awaitFrame("Faithful actual first frame", 0, PreviewQuality.Faithful) {
-                it.update(Project(listOf(first)), emptyMap(), emptyMap(), 0, PreviewQuality.Faithful)
-            }
-            assertEquals("Faithful playback must run before testing its fallback", PreviewQuality.Faithful, onMain { session.engine.quality })
-            onMain { session.engine.togglePlay() }
-            session.waitUntil("Faithful preview did not advance") { onMain { session.engine.positionMs >= 250 && session.engine.player.isPlaying } }
-            val before = onMain { session.engine.positionMs }
-            val unavailable = missingClip("Unavailable while playing", 600)
-            val following = clip(uri, "Playable after fallback", 1_000, 1_900)
-            val changed = Project(listOf(first, unavailable, following))
-            session.awaitFrame("Playing Faithful preflight fallback frame", 0, PreviewQuality.Fast) {
-                it.update(changed, emptyMap(), mapOf(unavailable.id to MediaFault.AssetUnavailable(unavailable.uri)), before, PreviewQuality.Faithful)
-            }
-            assertEquals(PreviewQuality.Fast, onMain { session.engine.quality })
-            assertTrue("Fallback reset the global position", onMain { session.engine.positionMs >= before - 150 })
-            session.waitUntil("Fallback did not preserve playback") { onMain { session.engine.player.isPlaying } }
-            assertTrue("Fallback needs an explanatory message", session.messages.any { it.isNotBlank() })
-            session.awaitFrame("Playable slot remains available after fallback", 2) {
-                it.pause()
-                it.seek(first.durationMs + unavailable.durationMs + 250)
-            }
-            session.assertPosition(first.durationMs + unavailable.durationMs + 250, following, 1_250)
-            session.assertTimelineDuration(changed.durationMs)
-            session.assertNoPlaybackErrors()
-        }
-    }
-
-    /** P0 gate for Fiel as the default: 2 audio + 2 overlays + a trimmed 2× clip; seek, resume, mute, player reuse. */
-    @Test
-    fun faithfulDefaultGateWithAudioOverlaysTrimAndSpeed() = withFixture { uri ->
+    fun exportCompositionKeepsVideoAndAudioLayers() = withFixture { uri ->
         val audioFile = File.createTempFile("preview-aac-", ".mp4", context.cacheDir)
         instrumentation.context.assets.open("compatibility/h264_8bit_aac.mp4").use { input -> audioFile.outputStream().use { input.copyTo(it) } }
         try {
@@ -226,44 +181,11 @@ class PreviewEngineTest {
                 audio = listOf(AudioClip(uri = audioUri, name = "Voz", sourceDurationMs = 1_000, offsetMs = 100, track = 0),
                     AudioClip(uri = audioUri, name = "Música", sourceDurationMs = 1_000, offsetMs = 1_500, track = 1)))
             assertEquals(1_300L, fast.durationMs)
-            assertEquals(1 + 2 + 2, VideoEngine.composition(project, emptyMap(), preview = true).sequences.size)
-            PreviewSession().use { session ->
-                assertEquals("Fiel is the default request", PreviewQuality.Faithful, onMain { session.engine.requestedQuality })
-                session.awaitFrame("Faithful gate first frame", 0, PreviewQuality.Faithful) {
-                    it.update(project, emptyMap(), emptyMap(), 0, PreviewQuality.Faithful)
-                }
-                val player = onMain { session.engine.player }
-                assertTrue(player is CompositionPlayer)
-                // Seek inside the second main clip, after the speed-changed trim.
-                onMain { session.engine.seek(2_000) }
-                session.waitUntil("Faithful seek did not land") { onMain { abs(session.engine.positionMs - 2_000) <= 150 } }
-                onMain { session.engine.togglePlay() }
-                session.waitUntil("Faithful did not play from the seek") { onMain { session.engine.player.isPlaying && session.engine.positionMs >= 2_250 } }
-                onMain { session.engine.pause() }
-                val paused = onMain { session.engine.positionMs }
-                Thread.sleep(400)
-                assertTrue("Pause must hold the position", abs(onMain { session.engine.positionMs } - paused) <= 60)
-                onMain { session.engine.togglePlay() }
-                session.waitUntil("Faithful did not resume") { onMain { session.engine.player.isPlaying && session.engine.positionMs >= paused + 200 } }
-                // Global mute and per-clip mute.
-                onMain { session.engine.setMuted(true) }
-                assertEquals(0f, onMain { session.engine.player.volume })
-                val beforeEdit = onMain { session.engine.positionMs }
-                val muted = project.copy(audio = project.audio.mapIndexed { i, a -> if (i == 0) a.copy(muted = true) else a })
-                assertEquals(1 + 2 + 1, VideoEngine.composition(muted, emptyMap(), preview = true).sequences.size)
-                onMain { session.engine.update(muted, emptyMap(), emptyMap(), beforeEdit, PreviewQuality.Faithful) }
-                session.waitUntil("Edit did not reapply Fiel") { onMain { session.engine.quality == PreviewQuality.Faithful && session.engine.player.isPlaying } }
-                onMain {
-                    assertSame("An edit must reuse the CompositionPlayer", player, session.engine.player)
-                    assertEquals(1, session.engine.faithfulPlayersCreated)
-                    assertEquals("Mute survives an edit", 0f, session.engine.player.volume)
-                    assertTrue("Position survives an edit", session.engine.positionMs >= beforeEdit - 150)
-                    assertNull(session.engine.degraded)
-                    session.engine.setMuted(false)
-                    assertEquals(1f, session.engine.player.volume)
-                }
-                session.assertNoPlaybackErrors()
-            }
+            assertEquals(1 + 2 + 2, VideoEngine.composition(project, emptyMap()).sequences.size)
+            val muted = project.copy(audio = project.audio.mapIndexed { index, audio ->
+                if (index == 0) audio.copy(muted = true) else audio
+            })
+            assertEquals(1 + 2 + 1, VideoEngine.composition(muted, emptyMap()).sequences.size)
         } finally { audioFile.delete() }
     }
 
@@ -338,7 +260,7 @@ class PreviewEngineTest {
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         lateinit var engine: PreviewEngine
             private set
-        private var bound: Player? = null
+        private var bound: ExoPlayer? = null
         private val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() { lastRenderedIndex.set(engine.player.currentMediaItemIndex) }
             override fun onPlayerError(error: PlaybackException) { errors.add(error) }
@@ -360,22 +282,21 @@ class PreviewEngineTest {
             val next = engine.player
             if (next === bound) return
             bound?.removeListener(listener)
-            (bound as? ExoPlayer)?.removeAnalyticsListener(analytics)
+            bound?.removeAnalyticsListener(analytics)
             bound = next
             lastRenderedIndex.set(-1)
             next.addListener(listener)
-            (next as? ExoPlayer)?.addAnalyticsListener(analytics)
-            if (next is CompositionPlayer) next.setVideoSurface(output.surface, Size(1_280, 720))
-            else next.setVideoSurface(output.surface)
+            next.addAnalyticsListener(analytics)
+            next.setVideoSurface(output.surface)
         }
-        fun awaitFrame(label: String, index: Int, quality: PreviewQuality? = null, action: (PreviewEngine) -> Unit): Long {
+        fun awaitFrame(label: String, index: Int, action: (PreviewEngine) -> Unit): Long {
             val baseline = output.frames.get()
             val started = SystemClock.elapsedRealtimeNanos()
             onMain { action(engine); bind() }
             waitUntil("$label: no real frame for media index $index") {
                 output.failure.get()?.let { throw AssertionError("Frame consumer failed", it) }
                 output.frames.get() > baseline && lastRenderedIndex.get() == index && onMain {
-                    engine.player.currentMediaItemIndex == index && (quality == null || engine.quality == quality)
+                    engine.player.currentMediaItemIndex == index
                 }
             }
             val elapsed = (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000

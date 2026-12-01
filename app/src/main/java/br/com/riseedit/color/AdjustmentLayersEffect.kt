@@ -18,7 +18,7 @@ import br.com.riseedit.core.ColorAdjust
 import br.com.riseedit.core.color.ColorGrade
 
 /**
- * Camadas de ajuste after composition. Export/Fiel: added to the Composition-level effects
+ * Camadas de ajuste after composition. Export: added to the Composition-level effects
  * (`Composition.Builder.setEffects`, Media3 1.9.0 — runs on the compositor output, i.e. main video
  * + overlays, before the text overlay), activated per frame by presentationTimeUs (composition
  * time) inside each layer's window. The live preview maps input stream timestamps to
@@ -40,15 +40,12 @@ internal class AdjustmentLayersEffect private constructor(
     companion object {
         const val TAG = "RiseColor"
 
-        fun forComposition(
-            layers: List<AdjustmentLayer>,
-            preview: Boolean
-        ): AdjustmentLayersEffect {
+        fun forComposition(layers: List<AdjustmentLayer>): AdjustmentLayersEffect {
             val snapshot = layers.toList()
-            Log.i(TAG, "adjustment layers in composition: ${snapshot.size} preview=$preview")
+            Log.i(TAG, "adjustment layers in composition: ${snapshot.size}")
             return AdjustmentLayersEffect({ us ->
                 AdjustmentStack.at(snapshot, us / 1000)
-            }, true, preview, snapshot.all { it.isNeutral })
+            }, true, false, snapshot.all { it.isNeutral })
         }
 
         fun live(source: (Long) -> List<AdjustmentPass>) =

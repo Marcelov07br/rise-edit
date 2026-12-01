@@ -50,10 +50,19 @@ object FrameCompat {
     /** Null = Media3 default; otherwise the tolerant processor. */
     fun factory(): VideoFrameProcessor.Factory? = if (tolerant) tolerantFactory() else null
 
+    /** Cache the displayed input so paused edits can replay it through the same graph. */
+    fun previewFactory(tolerant: Boolean): VideoFrameProcessor.Factory =
+        processorBuilder(tolerant)
+            .setEnableReplayableCache(true)
+            .build()
+
     fun tolerantFactory(): VideoFrameProcessor.Factory =
-        DefaultVideoFrameProcessor.Factory.Builder().setRequireRegisteringAllInputFrames(
-            false
-        ).build()
+        processorBuilder(tolerant = true).build()
+
+    private fun processorBuilder(tolerant: Boolean) =
+        DefaultVideoFrameProcessor.Factory.Builder().apply {
+            if (tolerant) setRequireRegisteringAllInputFrames(false)
+        }
 
     /** The frame-registration signature: an empty-queue NoSuchElementException in the cause chain. */
     fun isFrameRegistrationFailure(error: Throwable?): Boolean {

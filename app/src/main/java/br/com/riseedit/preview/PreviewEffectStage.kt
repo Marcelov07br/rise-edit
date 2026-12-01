@@ -11,7 +11,8 @@ import java.util.concurrent.Executor
 internal enum class PreviewEffectStage(val label: String) {
     Color("cor do clipe"),
     Adjustments("camadas de ajuste"),
-    Stabilization("estabilização");
+    Stabilization("estabilização"),
+    Canvas("enquadramento e fundo");
 
     fun track(effect: GlEffect): GlEffect = object : GlEffect by effect {
         override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {

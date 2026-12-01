@@ -24,7 +24,6 @@ import br.com.riseedit.editor.LayerCommands
 import br.com.riseedit.editor.MotionCoordinator
 import br.com.riseedit.editor.ProjectCommands
 import br.com.riseedit.editor.ProjectLoader
-import br.com.riseedit.preview.PreviewQuality
 
 /** UI facade. Coordinators share one document and one processing owner. */
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
@@ -59,6 +58,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     val player: Player get() = preview.engine.player
     internal val previewPlayhead get() = preview.engine.playhead
+    internal val previewRendersCanvas get() = preview.engine.rendersCanvas
+    internal val previewLimitedEffects get() = preview.engine.limitedEffects
     val previewClip get() = preview.engine.activeClip
     val previewSourceMs get() = preview.engine.activeSourceMs
     val scrubPending get() = preview.engine.scrubPending
@@ -70,7 +71,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun undo() = document.undo()
     fun redo() = document.redo()
 
-    fun previewQuality(quality: PreviewQuality) = preview.quality(quality)
+    internal fun redrawPreview() = preview.engine.redraw()
+    internal fun previewTransformDraft(clipId: String?, transform: br.com.riseedit.core.TransformKeyframe?) =
+        preview.engine.setTransformDraft(clipId, transform)
     fun scrubbing(enabled: Boolean) = preview.engine.scrubbing(enabled)
     fun suspendPreview() = preview.engine.pauseForProcessing()
     fun pausePreview() = preview.engine.pause()

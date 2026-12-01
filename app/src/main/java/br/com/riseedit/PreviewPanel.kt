@@ -2,12 +2,17 @@
 
 package br.com.riseedit
 
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
 import android.view.LayoutInflater
+import android.view.TextureView
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -15,16 +20,17 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,67 +39,41 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.view.doOnPreDraw
-import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import br.com.riseedit.color.ColorLive
+import br.com.riseedit.color.ScopesOverlay
+import br.com.riseedit.core.BackgroundKind
 import br.com.riseedit.core.Clip
-import br.com.riseedit.core.ColorAdjust
+import br.com.riseedit.core.FrameFormat
 import br.com.riseedit.core.MediaFault
-import br.com.riseedit.core.MotionSmoother
-import br.com.riseedit.core.Pose
-import br.com.riseedit.core.StabilizeMethod
+import br.com.riseedit.core.ScaleMode
 import br.com.riseedit.core.TextLayer
 import br.com.riseedit.core.Timeline
 import br.com.riseedit.core.TransformKeyframe
+import br.com.riseedit.core.outputAt
 import br.com.riseedit.edit.FrameSampler
 import br.com.riseedit.edit.PreviewEditLayer
 import br.com.riseedit.edit.PreviewEditState
+import br.com.riseedit.edit.PreviewItem
+import br.com.riseedit.edit.PreviewLayers
 import br.com.riseedit.edit.previewItems
+import br.com.riseedit.editor.ProxyBus
 import br.com.riseedit.media.displayMessage
-import br.com.riseedit.preview.PreviewQuality
-import kotlin.math.PI
-import kotlin.math.max
+import br.com.riseedit.proxy.ProxyToggle
+import br.com.riseedit.tools.ColorTools
+import br.com.riseedit.tools.VignetteHandle
 import kotlin.math.min
 import kotlinx.coroutines.launch
 
-/**
- * Transform applied on top of the decoded frame. Rápida draws the whole clip transform here. Fiel
- * already renders the committed transform in its GL graph, so only the delta of an in-progress
- * gesture draft is applied: live feedback without recreating the CompositionPlayer.
- */
-internal fun mainTransform(
-    fast: Boolean,
-    clip: Clip?,
-    draft: TransformKeyframe?,
-    sourceMs: Long
-): TransformKeyframe {
-    if (clip == null) return TransformKeyframe(0)
-    if (fast) return draft ?: Timeline.keyframe(clip, sourceMs)
-    if (draft == null) return TransformKeyframe(0)
-    val committed = Timeline.keyframe(clip, sourceMs)
-    return TransformKeyframe(
-        0,
-        draft.x - committed.x,
-        draft.y - committed.y,
-        if (committed.scale >
-            0f
-        ) {
-            draft.scale / committed.scale
-        } else {
-            1f
-        },
-        draft.rotation - committed.rotation,
-        if (committed.opacity > 0f) (draft.opacity / committed.opacity).coerceIn(0f, 1f) else 1f
-    )
-}
-
-/** TextureView lets the cheap preview transform decoded frames without the GL effect graph. */
 @Composable
 fun PreviewPanel(
     vm: EditorViewModel,
@@ -107,395 +87,368 @@ fun PreviewPanel(
     pickColor: ((Int) -> Unit)? = null,
     draftLookAll: Boolean = false
 ) {
-    val previewPlayer = vm.player
-    val fast = previewPlayer is ExoPlayer
+    val player = vm.player
     val playhead by vm.previewPlayhead.collectAsState()
     val clip = state.project.clips.getOrNull(playhead.clipIndex)
         .takeIf { state.project.id == playhead.projectId }
-    val sourceMs = playhead.sourceMs
-    val playing = playhead.playing
-    val analysis = clip?.let { vm.motionAnalysis(it.uri) }
-    val corrections =
-        remember(analysis, clip?.stabilization, clip?.startMs, clip?.endMs, state.comparing) {
-            if (analysis != null &&
-                clip.stabilization.enabled &&
-                !state.comparing
-            ) {
-                MotionSmoother.corrections(analysis, clip.stabilization, clip.startMs, clip.endMs)
-            } else {
-                emptyList()
-            }
-        }
-    // The paused overlay re-draws frames without the GL pipeline: it can reproduce the rigid
-    // pose/zoom with a graphicsLayer, but not the per-line warp. RIGID keeps the cheap overlay;
-    // WARP falls back to a same-position seek so the paused frame matches play exactly.
-    val overlayFriendly = corrections.isEmpty() ||
-        clip?.stabilization?.method != StabilizeMethod.WARP
-    val zoom = corrections.takeIf { it.isNotEmpty() }
-        ?.let { MotionSmoother.zoomAt(it, sourceMs).toFloat() } ?: 1f
-    val pose = if (overlayFriendly && corrections.isNotEmpty()) {
-        MotionSmoother.interpolate(corrections, sourceMs)
-    } else {
-        Pose()
-    }
-    LaunchedEffect(corrections, overlayFriendly, playing, fast) {
-        if (fast && !playing) redrawColor(previewPlayer)
-    }
     val edit = remember { PreviewEditState() }
-    val key = mainTransform(fast, clip, edit.draftFor(clip?.id), sourceMs)
-    val density = LocalDensity.current.density
-    val info = clip?.sourceInfo
-    val rotated = info?.rotationDegrees in listOf(90, 270)
-    val sourceRatio = if (info != null && info.width > 0 && info.height > 0) {
-        if (rotated) info.height.toFloat() / info.width else info.width.toFloat() / info.height
-    } else if (analysis != null) {
-        analysis.width.toFloat() / analysis.height
-    } else {
-        16f / 9
+    val draft = edit.draftFor(clip?.id)
+    val surface = remember { PreviewSurfaceCapture() }
+    val decodedRatio = decodedAspect(player)
+    val sourceRatio = sourceAspect(clip, decodedRatio)
+    val ratio = state.project.aspectRatio.takeIf { it > 0f } ?: sourceRatio
+    val items = previewItems(
+        state,
+        playhead.clipIndex.takeIf { clip != null },
+        playhead.sourceMs,
+        ratio,
+        textDraft,
+        draftLookAll
+    )
+    SideEffect { vm.previewTransformDraft(clip?.id, draft) }
+    DisposableEffect(vm) {
+        onDispose { vm.previewTransformDraft(null, null) }
     }
-    val outputRatio = state.project.aspectRatio.takeIf { it > 0 } ?: sourceRatio
-    // The paused overlay has its own decoded bitmap. The player resolves effects on its GL stream.
-    val layerPasses = androidx.compose.runtime.remember(
-        state.project.adjustmentLayers,
-        state.positionMs
-    ) {
-        br.com.riseedit.core.AdjustmentStack.at(state.project.adjustmentLayers, state.positionMs)
-    }
-    val (adjust, grade) = clip?.colorAt(sourceMs)
-        ?: (ColorAdjust.NEUTRAL to br.com.riseedit.core.color.ColorGrade())
-    androidx.compose.runtime.LaunchedEffect(adjust, grade, fast, layerPasses) {
-        if (fast && !playing) redrawColor(previewPlayer)
-    }
-    val index = state.project.clips.indexOfFirst { it.id == clip?.id }
-    val local = (
-        playhead.positionMs -
-            state.project.clips.take(index.coerceAtLeast(0)).sumOf { it.durationMs }
-        ).coerceAtLeast(0)
-    val fade = clip?.let { min(it.fadeMs, it.durationMs / 2) } ?: 0
-    val gain = if (!fast ||
-        fade <= 0 ||
-        clip == null
-    ) {
-        1f
-    } else {
-        min(
-            1f,
-            min(local.toFloat() / fade, (clip.durationMs - local).toFloat() / fade)
-        ).coerceIn(0f, 1f)
-    }
+    LaunchedEffect(vm, ColorLive.tick.intValue) { vm.redrawPreview() }
 
     BoxWithConstraints(
-        modifier.background(Color.Black).clip(RoundedCornerShape(16.dp)).then(
-            if (editable) {
-                Modifier
-            } else {
-                Modifier.clickable {
-                    vm.togglePlay()
-                }
-            }
-        ),
+        modifier.clip(RoundedCornerShape(16.dp)).background(Color.Black)
+            .then(if (editable) Modifier else Modifier.clickable(onClick = vm::togglePlay)),
         contentAlignment = Alignment.Center
     ) {
-        val outWidth = min(maxWidth.value, maxHeight.value * outputRatio)
-        val outHeight = outWidth / outputRatio
-        val fill = clip?.orientation?.scaleMode != br.com.riseedit.core.ScaleMode.FIT
-        val videoWidth: Float
-        val videoHeight: Float
-        if (!fast) {
-            videoWidth = outWidth
-            videoHeight = outHeight
-        } else if (fill) {
-            videoWidth = max(outWidth, outHeight * sourceRatio)
-            videoHeight = videoWidth / sourceRatio
-        } else {
-            videoWidth = min(outWidth, outHeight * sourceRatio)
-            videoHeight = videoWidth / sourceRatio
-        }
-        if (state.project.clips.isEmpty()) {
-            Text("PRÉVIA", color = Color.Gray)
-        } else if (state.previewFault !=
-            null
+        val geometry = PreviewGeometry.of(maxWidth.value, maxHeight.value, sourceRatio, ratio, clip)
+        PreviewPicture(
+            vm, state, player, clip, playhead.sourceMs, geometry,
+            decodedRatio ?: sourceRatio, draft, surface
         ) {
-            val tech = (state.previewFault as? MediaFault.PreviewFailed)?.technical
-            var open by androidx.compose.runtime.saveable.rememberSaveable {
-                androidx.compose.runtime.mutableStateOf(false)
-            }
-            androidx.compose.foundation.layout.Column(Modifier.padding(16.dp)) {
-                Text(
-                    state.previewFault.displayMessage(),
-                    style = MaterialTheme.typography.bodySmall
+            if (editable) {
+                PreviewGestures(
+                    vm,
+                    state,
+                    edit,
+                    items,
+                    clip,
+                    geometry,
+                    textDraft,
+                    mainSelected,
+                    onSelect,
+                    onDraftTransform,
+                    pickColor
                 )
-                if (tech != null) {
-                    Text(
-                        if (open) "Ocultar detalhes ▲" else "Detalhes técnicos ▼",
-                        Modifier.clickable { open = !open }.padding(top = 8.dp),
-                        color = Color.Gray,
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                    if (open) {
-                        Text(
-                            tech,
-                            color = Color.Gray,
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    }
-                }
-            }
-        } else {
-            Box(
-                Modifier.size(outWidth.dp, outHeight.dp).clip(RectangleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Box(
-                    Modifier.requiredSize(videoWidth.dp, videoHeight.dp).graphicsLayer {
-                        val o = clip?.orientation
-                        val flipX = if (o?.flipHorizontal == true) -1f else 1f
-                        val flipY = if (o?.flipVertical == true) -1f else 1f
-                        scaleX = key.scale * flipX
-                        scaleY = key.scale * flipY
-                        rotationZ = -(key.rotation + (o?.rotationDegrees ?: 0f))
-                        translationX = key.x * videoWidth * density / 2
-                        translationY = -key.y * videoHeight * density / 2
-                        alpha = key.opacity * gain
-                    }
-                ) {
-                    key(previewPlayer) {
-                        AndroidView(
-                            factory = { context ->
-                                val layout = if (fast) {
-                                    R.layout.preview_player
-                                } else {
-                                    R.layout.preview_player_faithful
-                                }
-                                val view = LayoutInflater.from(context).inflate(layout, null)
-                                (view as PlayerView).apply {
-                                    setEnableComposeSurfaceSyncWorkaround(true)
-                                    player = previewPlayer
-                                    setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-                                    if (fast) {
-                                        doOnPreDraw {
-                                            post {
-                                                // A seek to the same position is ignored by ExoPlayer. Reprepare after the real surface exists.
-                                                if (isAttachedToWindow &&
-                                                    player === previewPlayer &&
-                                                    previewPlayer.mediaItemCount > 0 &&
-                                                    !previewPlayer.playWhenReady
-                                                ) {
-                                                    val index = previewPlayer.currentMediaItemIndex
-                                                    val position = previewPlayer.currentPosition
-                                                    previewPlayer.stop()
-                                                    previewPlayer.seekTo(index, position)
-                                                    previewPlayer.prepare()
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            update = { view ->
-                                if (view.player !== previewPlayer) view.player = previewPlayer
-                            },
-                            // Stabilization runs inside the player's GL pipeline (live effect):
-                            // no Compose-side pose/zoom approximation anymore.
-                            modifier = Modifier.fillMaxSize(),
-                            onRelease = { it.player = null }
-                        )
-                    }
-                    // 0.19.3: while a scrub seek is decoding, the nearest cached film-strip tile gives feedback.
-                    if (fast && clip != null && vm.scrubPending) {
-                        br.com.riseedit.MediaAssets.nearestCached(
-                            clip.effectiveUri(true),
-                            sourceMs
-                        )?.let {
-                            androidx.compose.foundation.Image(
-                                it.asImageBitmap(),
-                                contentDescription = null,
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = androidx.compose.ui.layout.ContentScale.Fit
-                            )
-                        }
-                    }
-                    if (fast && clip != null && overlayFriendly) {
-                        br.com.riseedit.color.PausedColorOverlay(
-                            clip = clip,
-                            sourceMs = { sourceMs },
-                            playing = playing,
-                            adjust = adjust,
-                            grade = grade,
-                            layers = layerPasses,
-                            scrubbing = vm.isScrubbing,
-                            modifier = Modifier.fillMaxSize().graphicsLayer {
-                                scaleX = zoom
-                                scaleY = zoom
-                                rotationZ = (pose.angle * 180 / PI).toFloat()
-                                translationX =
-                                    if (analysis ==
-                                        null
-                                    ) {
-                                        0f
-                                    } else {
-                                        (
-                                            pose.x * videoWidth * density /
-                                                analysis.width
-                                            ).toFloat()
-                                    }
-                                translationY =
-                                    if (analysis ==
-                                        null
-                                    ) {
-                                        0f
-                                    } else {
-                                        (
-                                            pose.y * videoHeight * density /
-                                                analysis.height
-                                            ).toFloat()
-                                    }
-                            }
-                        )
-                    }
-                }
-                if (editable) {
-                    val items =
-                        previewItems(
-                            state,
-                            index.takeIf {
-                                it >= 0
-                            },
-                            sourceMs,
-                            outputRatio,
-                            textDraft,
-                            draftLookAll
-                        )
-                    val selectedId =
-                        textDraft?.id ?: state.layerId ?: clip?.id?.takeIf { mainSelected }
-                    val context = LocalContext.current
-                    val scope = rememberCoroutineScope()
-                    val pick = pickColor?.let { done ->
-                        { u: Float, v: Float ->
-                            clip?.let { c ->
-                                scope.launch {
-                                    FrameSampler.sample(
-                                        context,
-                                        c,
-                                        vm.previewSourceMs,
-                                        u,
-                                        v
-                                    )?.let(done)
-                                }
-                            }
-                            Unit
-                        }
-                    }
-                    PreviewEditLayer(
-                        vm,
-                        state,
-                        edit,
-                        items,
-                        selectedId,
-                        fast,
-                        onSelect,
-                        textDraft?.id,
-                        onDraftTransform,
-                        pick
-                    )
-                    // Vinheta tab open: draggable center on top of the edit layer, in video-frame coordinates.
-                    if (br.com.riseedit.tools.ColorTools.vignetteCenter != null) {
-                        Box(Modifier.requiredSize(videoWidth.dp, videoHeight.dp)) {
-                            br.com.riseedit.tools.VignetteHandle()
-                        }
-                    }
-                    // Ferramenta Máscara open: outlines + handles in the target's frame.
-                    MaskHandleLayer(
-                        state,
-                        outWidth,
-                        outHeight,
-                        videoWidth,
-                        videoHeight,
-                        outputRatio
-                    )
-                }
+            } else {
+                PreviewLayers(items, edit)
             }
         }
-        Surface(
-            Modifier.align(Alignment.TopStart).padding(6.dp),
-            color = Color.Black.copy(alpha = 0.7f),
-            shape = RoundedCornerShape(6.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = {
-                    vm.previewQuality(PreviewQuality.Fast)
-                }) { Text(if (fast) "• Rápida" else "Rápida") }
-                TextButton(onClick = {
-                    vm.previewQuality(PreviewQuality.Faithful)
-                }) { Text(if (fast) "Fiel" else "• Fiel") }
-            }
-        }
-        run {
-            val p = state.project
-            val available = (p.clips + p.overlays.map { it.clip }).any { it.hasPreviewProxy }
-            val generating = br.com.riseedit.editor.ProxyBus.state.collectAsState().value.active
-            if (available || generating) {
-                br.com.riseedit.proxy.ProxyToggle(
-                    available,
-                    p.useProxies,
-                    generating,
-                    Modifier.align(Alignment.BottomStart).padding(8.dp),
-                    vm::useProxies
-                )
-            }
-        }
-        if (clip != null) {
-            br.com.riseedit.color.ScopesOverlay(
-                clip,
-                { sourceMs },
-                playing,
-                Modifier.align(Alignment.TopEnd).padding(6.dp)
-            )
-        }
-        if (state.comparing) {
-            Text(
-                "Original · sem estabilização",
-                Modifier.align(Alignment.CenterStart).padding(8.dp),
-                style = MaterialTheme.typography.labelSmall
-            )
-        }
-        val notice =
-            state.previewDegraded?.let { "Fiel indisponível · $it Camadas e áudio extra omitidos." }
-                ?: if (fast) "Rápida (scrub) · camadas e áudio extra só na Fiel" else null
-        if (notice !=
-            null
-        ) {
-            Text(
-                notice,
-                Modifier.align(
-                    Alignment.BottomCenter
-                ).background(Color.Black.copy(alpha = 0.7f)).padding(6.dp).semantics {
-                    contentDescription =
-                        "Aviso da prévia"
-                },
-                style = MaterialTheme.typography.labelSmall
-            )
+        PreviewStatus(vm, state, clip, playhead.sourceMs, items)
+        if (clip != null && state.previewFault == null) {
+            ScopesOverlay(surface::capture, Modifier.align(Alignment.TopEnd).padding(6.dp))
         }
     }
 }
 
-/** Repaints the paused frame after a live color change (fast preview only). */
-internal fun redrawColor(player: androidx.media3.common.Player?) {
-    br.com.riseedit.color.ColorLive.tick.intValue++
-    val exo = player as? ExoPlayer ?: return
-    if (br.com.riseedit.color.ColorLive.overlayActive) {
-        android.util.Log.v("RiseColor", "redraw via overlay (no seek)")
-        return
+private data class PreviewGeometry(
+    val outWidth: Float,
+    val outHeight: Float,
+    val videoWidth: Float,
+    val videoHeight: Float,
+    val ratio: Float
+) {
+    companion object {
+        fun of(
+            maxW: Float,
+            maxH: Float,
+            sourceRatio: Float,
+            ratio: Float,
+            clip: Clip?
+        ): PreviewGeometry {
+            val width = min(maxW, maxH * ratio)
+            val height = width / ratio
+            val mode = clip?.orientation?.scaleMode ?: ScaleMode.FILL
+            val (fw, fh) = FrameFormat.previewContentSize(sourceRatio, ratio, mode)
+            return PreviewGeometry(width, height, width * fw, height * fh, ratio)
+        }
     }
-    android.util.Log.d("RiseColor", "redraw via seek (overlay inactive) pos=${exo.currentPosition}")
-    // VideoFrameProcessor.REDRAW needs a replayable frame cache that ExoPlayer never enables:
-    // redraw() throws UnsupportedOperationException on the playback thread -> player error.
-    // An exact seek to the same position re-decodes the frame through the live effect instead.
-    if (!exo.isPlaying &&
-        exo.mediaItemCount > 0 &&
-        exo.playbackState != androidx.media3.common.Player.STATE_IDLE
+}
+
+private fun sourceAspect(clip: Clip?, decodedRatio: Float?): Float {
+    val info = clip?.sourceInfo
+    if (info != null && info.width > 0 && info.height > 0) {
+        return if (info.rotationDegrees == 90 || info.rotationDegrees == 270) {
+            info.height.toFloat() / info.width
+        } else {
+            info.width.toFloat() / info.height
+        }
+    }
+    return decodedRatio ?: (16f / 9f)
+}
+
+@Composable
+private fun decodedAspect(player: Player): Float? {
+    var size by remember(player) { mutableStateOf(player.videoSize) }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                size = videoSize
+            }
+        }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+    return if (size.width > 0 && size.height > 0) {
+        size.width * size.pixelWidthHeightRatio / size.height
+    } else {
+        null
+    }
+}
+
+@Composable
+private fun PreviewPicture(
+    vm: EditorViewModel,
+    state: EditorState,
+    player: Player,
+    clip: Clip?,
+    sourceMs: Long,
+    geometry: PreviewGeometry,
+    decodedRatio: Float,
+    draft: TransformKeyframe?,
+    surface: PreviewSurfaceCapture,
+    layers: @Composable BoxScope.() -> Unit
+) {
+    val (outWidth, outHeight, videoWidth, videoHeight) = geometry
+    val canvas = vm.previewRendersCanvas
+    val bg = state.project.background
+    val background = if (!canvas &&
+        clip?.orientation?.scaleMode == ScaleMode.FIT &&
+        bg.kind == BackgroundKind.COLOR
     ) {
-        runCatching { exo.seekTo(exo.currentMediaItemIndex, exo.currentPosition) }
+        Color(bg.color)
+    } else {
+        Color.Black
+    }
+    Box(
+        Modifier.size(outWidth.dp, outHeight.dp).clip(RectangleShape).background(background),
+        contentAlignment = Alignment.Center
+    ) {
+        val placement = when {
+            canvas -> Modifier.mapCanvas(outWidth, outHeight, decodedRatio)
+            clip != null -> Modifier.requiredSize(videoWidth.dp, videoHeight.dp)
+                .fallbackTransform(clip, sourceMs, draft)
+            else -> Modifier.fillMaxSize()
+        }
+        PlayerSurface(player, surface, placement, state.previewFault == null)
+        if (state.project.clips.isEmpty()) {
+            Text("PRÉVIA", color = Color.Gray)
+        } else if (state.previewFault != null) {
+            PreviewFaultMessage(state.previewFault)
+        } else {
+            if (clip != null && vm.scrubPending) {
+                ScrubThumbnail(state.project.previewUri(clip), clip, sourceMs, draft, geometry)
+            }
+            layers()
+        }
+    }
+}
+
+private class PreviewSurfaceCapture {
+    var view: PlayerView? = null
+
+    fun capture(width: Int): Bitmap? {
+        val texture = view?.videoSurfaceView as? TextureView ?: return null
+        if (!texture.isAvailable || texture.width == 0 || texture.height == 0) return null
+        val height = (texture.height * width / texture.width).coerceAtLeast(1)
+        return try {
+            texture.getBitmap(width, height)
+        } catch (_: IllegalStateException) {
+            null
+        }
+    }
+}
+
+/** The GL graph fits to its surface. Keep that surface at the decoded ratio and scale the view. */
+private fun Modifier.mapCanvas(width: Float, height: Float, decodedRatio: Float): Modifier {
+    val surfaceWidth = min(width, height * decodedRatio)
+    val surfaceHeight = surfaceWidth / decodedRatio
+    if (surfaceWidth <= 0f || surfaceHeight <= 0f) return this
+    return requiredSize(surfaceWidth.dp, surfaceHeight.dp).graphicsLayer {
+        scaleX = width / surfaceWidth
+        scaleY = height / surfaceHeight
+    }
+}
+
+// AndroidView supplies its parent after the factory returns.
+@SuppressLint("InflateParams")
+@Composable
+private fun PlayerSurface(
+    player: Player,
+    capture: PreviewSurfaceCapture,
+    modifier: Modifier,
+    visible: Boolean
+) {
+    AndroidView(
+        factory = { context ->
+            val layout = LayoutInflater.from(context).inflate(R.layout.preview_player, null)
+            (layout as PlayerView).apply {
+                setEnableComposeSurfaceSyncWorkaround(true)
+                setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+            }
+        },
+        update = { view ->
+            capture.view = view
+            view.alpha = if (visible) 1f else 0f
+            if (view.player !== player) view.player = player
+        },
+        modifier = modifier,
+        onRelease = {
+            capture.view = null
+            it.player = null
+        }
+    )
+}
+
+@Composable
+private fun ScrubThumbnail(
+    uri: String,
+    clip: Clip,
+    sourceMs: Long,
+    draft: TransformKeyframe?,
+    geometry: PreviewGeometry
+) {
+    val bitmap = MediaAssets.nearestCached(uri, sourceMs) ?: return
+    Image(
+        bitmap.asImageBitmap(),
+        contentDescription = null,
+        modifier = Modifier.requiredSize(geometry.videoWidth.dp, geometry.videoHeight.dp)
+            .fallbackTransform(clip, sourceMs, draft),
+        contentScale = ContentScale.FillBounds
+    )
+}
+
+private fun Modifier.fallbackTransform(
+    clip: Clip,
+    sourceMs: Long,
+    draft: TransformKeyframe?
+): Modifier = graphicsLayer {
+    val key = draft ?: Timeline.keyframe(clip, sourceMs)
+    val orientation = clip.orientation
+    scaleX = key.scale * if (orientation.flipHorizontal) -1f else 1f
+    scaleY = key.scale * if (orientation.flipVertical) -1f else 1f
+    rotationZ = -(key.rotation + orientation.rotationDegrees)
+    translationX = key.x * size.width / 2
+    translationY = -key.y * size.height / 2
+    val fade = min(clip.fadeMs, clip.durationMs / 2)
+    val localMs = clip.outputAt(sourceMs) ?: 0L
+    val gain = if (fade > 0) min(localMs, clip.durationMs - localMs).toFloat() / fade else 1f
+    alpha = key.opacity * gain.coerceIn(0f, 1f)
+}
+
+@Composable
+private fun PreviewFaultMessage(fault: MediaFault) {
+    val tech = (fault as? MediaFault.PreviewFailed)?.technical
+    var open by rememberSaveable { mutableStateOf(false) }
+    Column(Modifier.padding(16.dp)) {
+        Text(fault.displayMessage(), style = MaterialTheme.typography.bodySmall)
+        if (tech != null) {
+            Text(
+                if (open) "Ocultar detalhes ▲" else "Detalhes técnicos ▼",
+                Modifier.clickable { open = !open }.padding(top = 8.dp),
+                color = Color.Gray,
+                style = MaterialTheme.typography.labelSmall
+            )
+            if (open) Text(tech, color = Color.Gray, style = MaterialTheme.typography.labelSmall)
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.PreviewGestures(
+    vm: EditorViewModel,
+    state: EditorState,
+    edit: PreviewEditState,
+    items: List<PreviewItem>,
+    clip: Clip?,
+    geometry: PreviewGeometry,
+    textDraft: TextLayer?,
+    mainSelected: Boolean,
+    onSelect: (Boolean) -> Unit,
+    onDraftTransform: (TextLayer) -> Unit,
+    pickColor: ((Int) -> Unit)?
+) {
+    val selected = textDraft?.id ?: state.layerId ?: clip?.id?.takeIf { mainSelected }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pick = if (pickColor != null && clip != null) {
+        { u: Float, v: Float ->
+            scope.launch {
+                FrameSampler.sample(context, clip, vm.previewSourceMs, u, v)?.let(pickColor)
+            }
+            Unit
+        }
+    } else {
+        null
+    }
+    PreviewEditLayer(
+        vm,
+        state,
+        edit,
+        items,
+        selected,
+        onSelect,
+        textDraft?.id,
+        onDraftTransform,
+        pick
+    )
+    if (ColorTools.vignetteCenter != null) {
+        Box(
+            Modifier.align(Alignment.Center)
+                .requiredSize(geometry.videoWidth.dp, geometry.videoHeight.dp)
+        ) { VignetteHandle() }
+    }
+    MaskHandleLayer(state, geometry)
+}
+
+@Composable
+private fun BoxScope.PreviewStatus(
+    vm: EditorViewModel,
+    state: EditorState,
+    clip: Clip?,
+    sourceMs: Long,
+    items: List<PreviewItem>
+) {
+    val project = state.project
+    val available = (project.clips + project.overlays.map { it.clip }).any { it.hasPreviewProxy }
+    val generating = ProxyBus.state.collectAsState().value.active
+    if (available || generating) {
+        ProxyToggle(
+            available,
+            project.useProxies,
+            generating,
+            Modifier.align(Alignment.BottomStart).padding(8.dp),
+            vm::useProxies
+        )
+    }
+    if (state.comparing) {
+        Text(
+            "Original · sem estabilização",
+            Modifier.align(Alignment.CenterStart).padding(8.dp),
+            style = MaterialTheme.typography.labelSmall
+        )
+    }
+    val notice = when {
+        state.previewFault != null || clip == null -> null
+        vm.previewLimitedEffects -> "Prévia com efeitos limitados"
+        items.any { it is PreviewItem.Overlay } -> "Camada de vídeo em miniatura"
+        clip.speedAt(sourceMs) > 8 -> "Velocidade aproximada na prévia"
+        else -> null
+    }
+    if (notice != null) {
+        Text(
+            notice,
+            Modifier.align(Alignment.BottomCenter)
+                .background(Color.Black.copy(alpha = 0.7f)).padding(6.dp)
+                .semantics { contentDescription = "Aviso da prévia" },
+            style = MaterialTheme.typography.labelSmall
+        )
     }
 }
 
@@ -504,14 +457,8 @@ internal fun redrawColor(player: androidx.media3.common.Player?) {
  * coords as the take shader), layer = output frame, overlay = the overlay's own box (rotated).
  */
 @Composable
-private fun MaskHandleLayer(
-    state: EditorState,
-    outWidth: Float,
-    outHeight: Float,
-    videoWidth: Float,
-    videoHeight: Float,
-    outputRatio: Float
-) {
+private fun MaskHandleLayer(state: EditorState, geometry: PreviewGeometry) {
+    val (outWidth, outHeight, videoWidth, videoHeight, outputRatio) = geometry
     val live = br.com.riseedit.tools.MaskLive
     val owner = live.owner ?: return
     if (live.shown.none { it.isGeometric }) return

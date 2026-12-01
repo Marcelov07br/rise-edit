@@ -11,10 +11,8 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import br.com.riseedit.diagnostics.Diagnostics
 
 /** Measures the player notifications, leaving playback decisions to PreviewEngine. */
-internal class PreviewPlaybackMetrics private constructor(
-    private val player: Player,
-    private val mode: PreviewQuality
-) : Player.Listener {
+internal class PreviewPlaybackMetrics private constructor(private val player: ExoPlayer) :
+    Player.Listener {
     private data class PendingFrame(val cut: Boolean, val itemIndex: Int, val startedMs: Long)
 
     private var pending: PendingFrame? = null
@@ -42,7 +40,7 @@ internal class PreviewPlaybackMetrics private constructor(
         pending = null
         val elapsedMs = SystemClock.elapsedRealtime() - request.startedMs
         if (elapsedMs <= MAX_WAIT_MS) {
-            Diagnostics.performance.firstFrame(mode, request.cut, elapsedMs)
+            Diagnostics.performance.firstFrame(request.cut, elapsedMs)
         }
     }
 
@@ -57,17 +55,16 @@ internal class PreviewPlaybackMetrics private constructor(
     override fun onPlayerError(error: PlaybackException) {
         pending = null
         if (error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED) {
-            Diagnostics.performance.frameProcessingError(mode)
+            Diagnostics.performance.frameProcessingError()
         }
     }
 
     companion object {
         private const val MAX_WAIT_MS = 5_000L
 
-        fun attach(player: Player) {
-            val mode = if (player is ExoPlayer) PreviewQuality.Fast else PreviewQuality.Faithful
-            player.addListener(PreviewPlaybackMetrics(player, mode))
-            if (player is ExoPlayer) player.addAnalyticsListener(DecoderMetrics)
+        fun attach(player: ExoPlayer) {
+            player.addListener(PreviewPlaybackMetrics(player))
+            player.addAnalyticsListener(DecoderMetrics)
         }
     }
 

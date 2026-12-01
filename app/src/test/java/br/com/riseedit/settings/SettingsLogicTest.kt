@@ -8,6 +8,7 @@ import br.com.riseedit.core.TvStandard
 import br.com.riseedit.media.StillClip
 import br.com.riseedit.picker.PickerSelection
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -37,6 +38,13 @@ class SettingsLogicTest {
                 )
             )
         )
+    }
+
+    @Test fun legacyPreviewPreferenceIsIgnored() {
+        val previous = AppSettings(accent = Accent.MINT, haptics = false)
+        val loaded = AppSettings.fromMap(previous.toMap() + ("preview" to "Faithful"))
+        assertEquals(previous, loaded)
+        assertFalse(loaded.toMap().containsKey("preview"))
     }
 
     @Test fun exportDefaultsCarryNtsc() {

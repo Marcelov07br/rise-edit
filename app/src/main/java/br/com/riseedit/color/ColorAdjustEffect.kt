@@ -17,7 +17,7 @@ import br.com.riseedit.core.color.ColorGrade
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/** Live state for the fast preview player and the hold-to-compare button. */
+/** The preview tools' display flags. */
 internal object ColorLive {
     /** True while the user holds "Comparar": every ColorAdjustEffect outputs the original. */
     @Volatile var holdOriginal = false
@@ -34,18 +34,14 @@ internal object ColorLive {
     /** Bumped on every live change (incl. compare) so the paused overlay re-renders. */
     val tick = androidx.compose.runtime.mutableIntStateOf(0)
 
-    /** True while the paused GL overlay covers the player (no seek-redraw needed). */
-    @Volatile var overlayActive = false
-
-    /** Last paused frame rendered by the export shader (scopes reuse it, no extra GPU pass). */
-    val scopeFrame = androidx.compose.runtime.mutableStateOf<android.graphics.Bitmap?>(null)
+    fun invalidate() { tick.intValue++ }
 }
 
 /**
  * One pass, fixed order: [grade LUT if lutBeforeAdjust] → exposure → temperature/tint →
  * contrast(pivot) → shadows/highlights → saturation/vibrance → HSL → lift/gamma/gain → curves →
  * [grade LUT]. Formulas come from [ColorAdjustMath.GLSL] (shared source).
- * Static instances (export/faithful preview) are no-ops when neutral. A live instance resolves
+ * Static instances for export are no-ops when neutral. A live instance resolves
  * color from its input stream at each decoded frame's source time.
  */
 internal class ColorAdjustEffect private constructor(
@@ -54,15 +50,12 @@ internal class ColorAdjustEffect private constructor(
     private val preview: Boolean,
     private val animated: Boolean = false
 ) : GlEffect {
-    constructor(adjust: ColorAdjust, grade: ColorGrade, preview: Boolean) :
-        this({ _ -> adjust to grade }, true, preview)
-
     /**
-     * Export/faithful preview of a clip with color keyframes: values come from
+     * Export of a clip with color keyframes: values come from
      * [br.com.riseedit.core.Clip.colorAt] at the source time of each frame (same mapping as
      * ClipTransform: presentationTimeUs/1000 − offset → clip.sourceAt). Uniforms only, no rebuild.
      */
-    constructor(clip: br.com.riseedit.core.Clip, offsetMs: Long, preview: Boolean) : this(
+    constructor(clip: br.com.riseedit.core.Clip, offsetMs: Long) : this(
         if (clip.colorKeys.isEmpty && clip.masks.isEmpty) {
             { _ -> clip.adjustments to clip.grade }
         } else if (clip.colorKeys.isEmpty &&
@@ -75,7 +68,7 @@ internal class ColorAdjustEffect private constructor(
             }
         },
         true,
-        preview,
+        false,
         !clip.colorKeys.isEmpty
     )
 
@@ -139,7 +132,7 @@ internal class ColorAdjustEffect private constructor(
 
 /**
  * The single color pass (program + LUT/curve textures + uniforms) shared by the Media3 effect
- * (export/playback) and the paused-preview renderer [PausedColorRenderer]: same shader, same
+ * (export/playback) and [FilterThumbnailRenderer]: same shader, same
  * uniforms, same LUT/curve baking → identical math. Must be used on a thread with a current GL context.
  */
 internal class ColorPass {

@@ -1,13 +1,16 @@
 package br.com.riseedit.preview
 
 import br.com.riseedit.core.AdjustmentLayer
+import br.com.riseedit.core.BackgroundKind
 import br.com.riseedit.core.Clip
 import br.com.riseedit.core.ColorAdjust
+import br.com.riseedit.core.FrameBackground
 import br.com.riseedit.core.MotionAnalysis
 import br.com.riseedit.core.MotionSample
 import br.com.riseedit.core.Pose
 import br.com.riseedit.core.SpeedPoint
 import br.com.riseedit.core.Stabilization
+import br.com.riseedit.core.TransformKeyframe
 import br.com.riseedit.core.color.ColorKey
 import br.com.riseedit.core.color.ColorKeyGroup
 import br.com.riseedit.core.color.ColorKeyframes
@@ -94,6 +97,30 @@ class PreviewRenderStateTest {
         )
         assertEquals(0.5f, queued.colorAt(0).first.exposure)
         assertNull(state.bind(slot, relativeClock(clip)))
+    }
+
+    @Test
+    fun canvasEditsUpdateTheExistingStreamsAndScopeDraftsToTheirClip() {
+        val first = clip("take", 500, 1_500)
+        val second = clip("next", 1_500, 2_500)
+        val slots = listOf(slot(first), slot(second))
+        val timeline = PreviewTimeline(listOf(first, second))
+        val state = PreviewRenderState()
+        state.update(timeline, slots, emptyMap(), emptyList())
+        val firstEffects = requireNotNull(state.bind(slots[0], relativeClock(first)))
+        val nextEffects = requireNotNull(state.bind(slots[1], relativeClock(second)))
+        val background = FrameBackground(kind = BackgroundKind.BLUR)
+        val draft = TransformKeyframe(0, x = 0.3f, scale = 1.5f)
+        state.update(timeline, slots, emptyMap(), emptyList(), 1f, background)
+        state.setDraft("project", first.id, draft)
+
+        val frame = firstEffects.canvasAt(300_000)
+        assertEquals(1f, frame.ratio)
+        assertEquals(background, frame.background)
+        assertEquals(draft, frame.transform)
+        assertEquals(0f, nextEffects.canvasAt(0).transform.x)
+        state.setDraft(null, null, null)
+        assertEquals(0f, firstEffects.canvasAt(300_000).transform.x)
     }
 
     private fun clip(id: String, start: Long, end: Long) =

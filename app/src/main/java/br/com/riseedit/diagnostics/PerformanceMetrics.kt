@@ -3,35 +3,29 @@
 package br.com.riseedit.diagnostics
 
 import androidx.media3.exoplayer.DecoderCounters
-import br.com.riseedit.preview.PreviewQuality
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.roundToLong
 
 /** Session totals and bounded latency samples, included in the existing shareable diagnostics. */
 internal class PerformanceMetrics {
-    private class Preview {
-        val seeks = Samples()
-        val cuts = Samples()
-        var errors7001 = 0L
-    }
-
-    private val previews = PreviewQuality.entries.associateWith { Preview() }
+    private val seeks = Samples()
+    private val cuts = Samples()
+    private var errors7001 = 0L
     private val motion = Samples()
     private val activeDecoders = mutableSetOf<DecoderCounters>()
     private var rendered = 0L
     private var dropped = 0L
 
     @Synchronized
-    fun firstFrame(mode: PreviewQuality, cut: Boolean, elapsedMs: Long) {
-        val preview = previews.getValue(mode)
-        val samples = if (cut) preview.cuts else preview.seeks
+    fun firstFrame(cut: Boolean, elapsedMs: Long) {
+        val samples = if (cut) cuts else seeks
         samples.add(elapsedMs)
     }
 
     @Synchronized
-    fun frameProcessingError(mode: PreviewQuality) {
-        previews.getValue(mode).errors7001++
+    fun frameProcessingError() {
+        errors7001++
     }
 
     @Synchronized
@@ -57,18 +51,10 @@ internal class PerformanceMetrics {
 
     @Synchronized
     fun report(): String = buildString {
-        previews.forEach { (mode, preview) ->
-            appendLine("${mode.label} · erros 7001=${preview.errors7001}")
-            appendLine("  Seek até o primeiro quadro: ${preview.seeks.summary("ms")}")
-            if (mode == PreviewQuality.Fast) {
-                appendLine(
-                    "  Troca automática de clipe até o primeiro quadro: ${preview.cuts.summary(
-                        "ms"
-                    )}"
-                )
-                appendLine("  Quadros descartados pelo decoder: ${frameDropSummary()}")
-            }
-        }
+        appendLine("Prévia · erros 7001=$errors7001")
+        appendLine("  Seek até o primeiro quadro: ${seeks.summary("ms")}")
+        appendLine("  Troca automática de clipe até o primeiro quadro: ${cuts.summary("ms")}")
+        appendLine("  Quadros descartados pelo decoder: ${frameDropSummary()}")
         appendLine("Análise de movimento (fora do cache): ${motion.summary("ms/min de vídeo")}")
     }
 

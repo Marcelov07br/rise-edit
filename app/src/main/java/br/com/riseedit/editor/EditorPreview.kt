@@ -5,7 +5,6 @@ package br.com.riseedit.editor
 import android.content.Context
 import br.com.riseedit.preview.PlayheadSnapshot
 import br.com.riseedit.preview.PreviewEngine
-import br.com.riseedit.preview.PreviewQuality
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -33,12 +32,7 @@ internal class EditorPreview(
     }
 
     private fun changed() = document.update {
-        it.copy(
-            previewQuality = engine.quality,
-            previewRequested = engine.requestedQuality,
-            previewDegraded = engine.degraded,
-            previewGeneration = it.previewGeneration + 1
-        )
+        it.copy(previewGeneration = it.previewGeneration + 1)
     }
 
     fun rebuild() {
@@ -58,19 +52,12 @@ internal class EditorPreview(
                 project,
                 document.analyses,
                 document.faults,
-                state.positionMs,
-                state.previewRequested
+                state.positionMs
             )
             syncPlayhead(engine.playhead.value)
         } catch (error: Exception) {
             document.message("Prévia indisponível: ${error.localizedMessage}")
         }
-    }
-
-    fun quality(value: PreviewQuality) {
-        engine.clearDegraded()
-        document.update { it.copy(previewRequested = value) }
-        rebuild()
     }
 
     fun compare() {

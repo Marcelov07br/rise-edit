@@ -6,11 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
-import android.view.PixelCopy
-import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
@@ -19,29 +15,27 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.transformer.CompositionPlayer
 import androidx.media3.ui.PlayerView
 import androidx.test.platform.app.InstrumentationRegistry
+import br.com.riseedit.core.BackgroundKind
 import br.com.riseedit.core.Clip
+import br.com.riseedit.core.FrameBackground
 import br.com.riseedit.core.Project
-import br.com.riseedit.preview.PreviewQuality
+import br.com.riseedit.core.ScaleMode
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
 import java.io.FileInputStream
 import java.util.UUID
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
-/** Exercises the real Compose -> AndroidView -> PlayerView binding for both preview backends. */
+/** Exercises the real Compose -> AndroidView -> PlayerView binding for the editor's single preview. */
 class PreviewUiTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
 
     @Test
-    fun realPlayerViewsSwitchQualityRenderPixelsAndPauseWhenLeavingEditor() {
+    fun editingFitBackgroundKeepsThePlayerAndSurfaceAndLeavingPauses() {
         val source = File.createTempFile("preview-ui-720p-", ".mp4", context.cacheDir)
         instrumentation.context.assets.open("compatibility/h264_720p_scrub.mp4").use { input ->
             source.outputStream().use { input.copyTo(it) }
@@ -62,35 +56,30 @@ class PreviewUiTest {
             // Opening through the actual project card also changes MainActivity's active project route.
             click(project.name, scroll = true)
             waitUntil("Project did not finish opening") { onMain { vm.state.value.project.id == project.id && vm.state.value.busy == null } }
-            val fast = awaitPreview(host, vm, PreviewQuality.Fast)
-            assertTrue(onMain { fast.videoSurfaceView is TextureView })
-            assertTrue(onMain { vm.player is ExoPlayer })
+            val view = awaitPreview(host, vm)
+            val player = onMain { vm.player }
+            val surface = onMain { view.videoSurfaceView as TextureView }
+            assertTrue(player is ExoPlayer)
             assertEditorControlsVisible()
-            screenshot("preview-fast-test.png")
 
-            click("Fiel")
-            val faithful = awaitPreview(host, vm, PreviewQuality.Faithful)
-            assertTrue(onMain { faithful.videoSurfaceView is SurfaceView })
-            assertTrue(onMain { vm.player is CompositionPlayer })
+            verifyPausedFitBackground(vm, surface)
+            assertSame(view, awaitPreview(host, vm))
+            assertSame(surface, onMain { view.videoSurfaceView })
+            assertSame(player, onMain { vm.player })
+            assertEquals(0L, onMain { player.currentPosition })
+            assertFalse(onMain { player.isPlaying })
             assertEditorControlsVisible()
-            screenshot("preview-faithful-test.png")
-
-            click("Rápida")
-            val returnedFast = awaitPreview(host, vm, PreviewQuality.Fast)
-            assertTrue(onMain { returnedFast.videoSurfaceView is TextureView })
-            assertTrue(onMain { vm.player is ExoPlayer })
-            assertNull(onMain { vm.state.value.previewFault })
-            assertEditorControlsVisible()
+            screenshot("preview-fit-test.png")
 
             onMain { vm.seek(300); if (!vm.player.playWhenReady) vm.togglePlay() }
-            waitUntil("Fast preview did not start playing") { onMain { vm.player.isPlaying } }
+            waitUntil("Preview did not start playing") { onMain { vm.player.isPlaying } }
             click("Projetos")
             waitNode("RISE EDIT")
             waitUntil("Returning home left preview playback active") { onMain { !vm.player.isPlaying && !vm.player.playWhenReady } }
 
             click(project.name, scroll = true)
             waitUntil("Project did not reopen") { onMain { vm.state.value.busy == null && vm.state.value.project.id == project.id } }
-            awaitPreview(host, vm, PreviewQuality.Fast)
+            awaitPreview(host, vm)
             assertFalse("Reopening the editor resumed old play intent", onMain { vm.player.playWhenReady })
 
             onMain { vm.seek(300); vm.togglePlay() }
@@ -108,12 +97,35 @@ class PreviewUiTest {
         }
     }
 
-    private fun awaitPreview(activity: MainActivity, vm: EditorViewModel, quality: PreviewQuality): PlayerView {
+    private fun verifyPausedFitBackground(vm: EditorViewModel, surface: TextureView) {
+        onMain {
+            val opened = vm.state.value.project
+            val clip = opened.clips.first()
+            vm.clipSettings(clip.copy(orientation = clip.orientation.copy(scaleMode = ScaleMode.FIT)))
+            vm.projectSettings(1f, opened.export)
+            vm.background(FrameBackground(BackgroundKind.COLOR, Color.MAGENTA))
+        }
+        waitUntil("FIT background did not redraw the paused frame") {
+            onMain {
+                val bitmap = surface.takeIf { it.isAvailable }?.getBitmap(48, 48)
+                bitmap?.let {
+                    try {
+                        val pixel = it.getPixel(24, 3)
+                        Color.red(pixel) > 220 && Color.green(pixel) < 50 && Color.blue(pixel) > 220
+                    } finally {
+                        it.recycle()
+                    }
+                } == true
+            }
+        }
+    }
+
+    private fun awaitPreview(activity: MainActivity, vm: EditorViewModel): PlayerView {
         var found: PlayerView? = null
-        waitUntil("$quality preview did not bind and render real pixels") {
+        waitUntil("Preview did not bind and render real pixels") {
             val view = onMain {
                 val state = vm.state.value
-                if (state.busy != null || state.previewQuality != quality || state.previewFault != null || vm.player.playbackState != Player.STATE_READY) null
+                if (state.busy != null || state.previewFault != null || vm.player.playbackState != Player.STATE_READY) null
                 else playerViews(activity.window.decorView).firstOrNull { it.isShown && it.player === vm.player }
             } ?: return@waitUntil false
             if (hasSourcePixels(view)) { found = view; true } else false
@@ -141,23 +153,11 @@ class PreviewUiTest {
     }
 
     private fun hasSourcePixels(playerView: PlayerView): Boolean {
-        val output = onMain { playerView.videoSurfaceView } ?: return false
-        val size = onMain { output.width to output.height }
-        if (size.first <= 0 || size.second <= 0) return false
-        val bitmap = Bitmap.createBitmap(size.first, size.second, Bitmap.Config.ARGB_8888)
+        val bitmap = onMain {
+            val texture = playerView.videoSurfaceView as? TextureView
+            texture?.takeIf { it.isAvailable }?.getBitmap(90, 90)
+        } ?: return false
         try {
-            val copied = when (output) {
-                is TextureView -> onMain { output.isAvailable && output.getBitmap(bitmap) != null }
-                is SurfaceView -> {
-                    if (!onMain { output.holder.surface.isValid }) return false
-                    val done = CountDownLatch(1)
-                    val result = AtomicInteger(-1)
-                    onMain { PixelCopy.request(output, bitmap, { status -> result.set(status); done.countDown() }, Handler(Looper.getMainLooper())) }
-                    done.await(2, TimeUnit.SECONDS) && result.get() == PixelCopy.SUCCESS
-                }
-                else -> false
-            }
-            if (!copied) return false
             // The testsrc2 fixture contains saturated colors; black/shutter pixels cannot satisfy this.
             return (1..8).any { row -> (1..8).any { column ->
                 val color = bitmap.getPixel(column * bitmap.width / 9, row * bitmap.height / 9)

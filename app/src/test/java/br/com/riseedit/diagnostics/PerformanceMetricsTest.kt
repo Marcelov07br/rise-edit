@@ -3,7 +3,6 @@
 package br.com.riseedit.diagnostics
 
 import androidx.media3.exoplayer.DecoderCounters
-import br.com.riseedit.preview.PreviewQuality
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -11,14 +10,14 @@ class PerformanceMetricsTest {
     @Test
     fun keepsTheLast256LatencySamplesAndCountsAllOfThem() {
         val metrics = PerformanceMetrics()
-        (1L..300L).forEach { metrics.firstFrame(PreviewQuality.Fast, cut = false, elapsedMs = it) }
-        metrics.firstFrame(PreviewQuality.Fast, cut = true, elapsedMs = 23)
-        metrics.frameProcessingError(PreviewQuality.Faithful)
+        (1L..300L).forEach { metrics.firstFrame(cut = false, elapsedMs = it) }
+        metrics.firstFrame(cut = true, elapsedMs = 23)
+        metrics.frameProcessingError()
 
         val report = metrics.report()
         assertTrue(report.contains("p50=172 ms, p95=288 ms (n=256/300)"))
         assertTrue(report.contains("Troca automática de clipe até o primeiro quadro: p50=23 ms"))
-        assertTrue(report.contains("Fiel · erros 7001=1"))
+        assertTrue(report.contains("Prévia · erros 7001=1"))
     }
 
     @Test

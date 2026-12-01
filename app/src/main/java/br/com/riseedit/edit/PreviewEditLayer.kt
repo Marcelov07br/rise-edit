@@ -86,7 +86,7 @@ internal class PreviewEditState {
 /**
  * Tactile editing over the output frame: tap selects, one finger moves, two fingers scale and
  * rotate, double tap resets. Snaps to the frame center/edges and to right angles with a haptic
- * tick. Overlays and texts are drawn as live stand-ins in the fast preview.
+ * tick. Video layers use thumbnails and text uses the export text renderer.
  */
 @Composable
 internal fun BoxScope.PreviewEditLayer(
@@ -95,7 +95,6 @@ internal fun BoxScope.PreviewEditLayer(
     edit: PreviewEditState,
     items: List<PreviewItem>,
     selectedId: String?,
-    fast: Boolean,
     onSelect: (Boolean) -> Unit,
     draftId: String? = null,
     onDraft: (TextLayer) -> Unit = {},
@@ -133,13 +132,19 @@ internal fun BoxScope.PreviewEditLayer(
             .previewTaps(enabled, latestItems, latestSelected) { actions.value }
             .previewTransforms(enabled, latestItems, latestSelected, edit) { actions.value }
     ) {
-        items.filter { it !is PreviewItem.Main && (fast || edit.draftId == it.id || it.isEditing) }
-            .forEach { StandIn(it, edit.draftFor(it.id) ?: it.transform) }
+        PreviewLayers(items, edit)
         items.firstOrNull { it.id == selectedId }?.let { item ->
             SelectionBox(item, edit.draftFor(item.id) ?: item.transform)
             KeyframeButton(item) { actions.value.commit(item.toggleKey()) }
         }
         Guides(edit, density)
+    }
+}
+
+@Composable
+internal fun BoxScope.PreviewLayers(items: List<PreviewItem>, edit: PreviewEditState) {
+    items.forEach {
+        if (it !is PreviewItem.Main) StandIn(it, edit.draftFor(it.id) ?: it.transform)
     }
 }
 
@@ -218,7 +223,7 @@ private fun BoxScope.TextStandIn(item: PreviewItem.Text, t: TransformKeyframe) {
     }
 }
 
-/** Fast-preview approximation of the overlay mask (Fiel renders the exact shader). */
+/** Approximation of the export overlay mask over a thumbnail. */
 private fun Modifier.overlayMask(layer: VideoOverlay): Modifier = when (layer.mask) {
     OverlayMask.NONE -> this
     OverlayMask.CIRCLE -> if (layer.maskInvert) this else clip(CircleShape)
@@ -465,12 +470,10 @@ private fun grabTarget(
         ?: hitTest(items, p, width, height)
 }
 
-private val PreviewItem.isEditing get() = this is PreviewItem.Text && editing
-
 /**
  * Fast-preview stand-in of the Máscara tool on an overlay: the coverage is computed by the CPU
  * mirror ([br.com.riseedit.core.mask.MaskMath], same formulas as the shader) into a small alpha
- * bitmap and applied with DstIn. Color masks need the overlay pixels → only exact in Fiel/export
+ * bitmap and applied with DstIn. Color masks need the overlay pixels → only exact in the export
  * (here they count as fully opaque).
  */
 private fun Modifier.maskedBy(set: br.com.riseedit.core.mask.MaskSet, sourceMs: Long): Modifier {

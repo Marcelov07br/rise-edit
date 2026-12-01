@@ -155,15 +155,14 @@ internal object MaskLive {
     var onGeom: ((String, MaskGeom) -> Unit)? = null
     var clipboard by mutableStateOf<MaskSet?>(null)
 
-    fun setView(on: Boolean, player: androidx.media3.common.Player?) {
+    fun showMaskPreview(on: Boolean) {
         view = on
         val o = owner
         br.com.riseedit.color.ColorLive.maskViewClip = on && o == MaskOwner.CLIP
         br.com.riseedit.color.ColorLive.maskViewLayer =
             if (on && o == MaskOwner.LAYER) ownerId else null
-        br.com.riseedit.color.ColorLive.tick.intValue++
+        br.com.riseedit.color.ColorLive.invalidate()
         Log.i(MASK_TAG, "mask view=$on owner=$o")
-        br.com.riseedit.redrawColor(player)
     }
 
     fun clear() {
@@ -175,6 +174,7 @@ internal object MaskLive {
             view = false
             br.com.riseedit.color.ColorLive.maskViewClip = false
             br.com.riseedit.color.ColorLive.maskViewLayer = null
+            br.com.riseedit.color.ColorLive.invalidate()
         }
     }
 }
@@ -234,7 +234,7 @@ private fun EditorViewModel.latestMasks(ref: MaskRef) =
     maskTarget(state.value)?.takeIf { it.id == ref.id } ?: ref
 
 private fun MaskLive.bind(vm: EditorViewModel, ref: MaskRef, selected: String?) {
-    if (ownerId != ref.id && view) setView(false, vm.player)
+    if (ownerId != ref.id && view) showMaskPreview(false)
     owner = ref.owner
     ownerId = ref.id
     shown = ref.masks.at(ref.timeMs)
@@ -278,7 +278,7 @@ private fun maskUi(vm: EditorViewModel, ref: MaskRef): MaskUi {
             Log.i(MASK_TAG, "key toggle ${m.id.take(6)} at ${t.timeMs}ms -> ${out.keys.size} keys")
             commit(t.masks.replace(out))
         },
-        onView = { MaskLive.setView(!MaskLive.view, vm.player) },
+        onView = { MaskLive.showMaskPreview(!MaskLive.view) },
         onCopy = {
             MaskLive.clipboard = r().masks
             vm.message("Máscaras copiadas")

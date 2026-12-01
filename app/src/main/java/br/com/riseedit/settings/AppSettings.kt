@@ -9,7 +9,6 @@ import br.com.riseedit.core.ProjectFormat
 import br.com.riseedit.core.Resolution
 import br.com.riseedit.core.TvStandard
 import br.com.riseedit.core.VideoCodec
-import br.com.riseedit.preview.PreviewQuality
 
 /** Timeline thumbnail density: target tile width in dp. */
 enum class ThumbDensity(val label: String, val tileDp: Double) {
@@ -34,7 +33,6 @@ data class AppSettings(
     val quality: Quality = Quality.GOOD,
     /** SAF tree URI; null = ask with the system "Salvar como" every export. */
     val exportFolder: String? = null,
-    val previewQuality: PreviewQuality = PreviewQuality.Faithful,
     val autoProxy4k: Boolean = true,
     /** 0.24.0: preview proxies for heavy media. */
     val proxyResolution: br.com.riseedit.core.ProxyResolution = br.com.riseedit.core.ProxyResolution.P720,
@@ -65,7 +63,6 @@ data class AppSettings(
         put("codec", codec.name)
         put("quality", quality.name)
         exportFolder?.let { put("exportFolder", it) }
-        put("preview", previewQuality.name)
         put("autoProxy4k", autoProxy4k.toString())
         put("proxyRes", proxyResolution.name)
         put("proxyCodec", proxyCodec.name)
@@ -101,7 +98,6 @@ data class AppSettings(
                 codec = m.enum("codec", d.codec),
                 quality = m.enum("quality", d.quality),
                 exportFolder = m["exportFolder"]?.takeIf { it.isNotBlank() },
-                previewQuality = m.enum("preview", d.previewQuality),
                 autoProxy4k = m.bool("autoProxy4k", d.autoProxy4k),
                 proxyResolution = m.enum("proxyRes", d.proxyResolution),
                 proxyCodec = m.enum("proxyCodec", d.proxyCodec),

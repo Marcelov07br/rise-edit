@@ -37,6 +37,17 @@ enum class FormatRatio(val label: String, val ratio: Float) {
 }
 
 object FrameFormat {
+    /** Unscaled source size in fractions of the preview canvas, before the clip transform. */
+    fun previewContentSize(
+        sourceAspect: Float,
+        canvasAspect: Float,
+        scaleMode: ScaleMode
+    ): Pair<Float, Float> {
+        val relative = sourceAspect / canvasAspect
+        val fit = scaleMode == ScaleMode.FIT
+        return if ((relative > 1f) == fit) 1f to 1f / relative else relative to 1f
+    }
+
     /**
      * Output canvas that contains an [inW]×[inH] frame at [ratio] (letterbox/pillarbox):
      * one side kept, the other grown. Even dimensions (encoders).

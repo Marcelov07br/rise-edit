@@ -12,8 +12,11 @@ import br.com.riseedit.core.AdjustmentStack
 import br.com.riseedit.core.Clip
 import br.com.riseedit.core.ColorAdjust
 import br.com.riseedit.core.Correction
+import br.com.riseedit.core.FrameBackground
 import br.com.riseedit.core.MotionAnalysis
 import br.com.riseedit.core.MotionSmoother
+import br.com.riseedit.core.Timeline
+import br.com.riseedit.core.TransformKeyframe
 import br.com.riseedit.core.color.ColorGrade
 
 /** Converts a GL timestamp back to the source clock of the stream registered with Media3. */
@@ -33,17 +36,21 @@ internal data class PreviewFrameClock(
 internal class PreviewStreamEffects(
     val colorAt: (Long) -> Pair<ColorAdjust, ColorGrade>,
     val adjustmentsAt: (Long) -> List<AdjustmentPass>,
-    val stabilizationAt: (Long) -> StabilizationEffect.Frame?
+    val stabilizationAt: (Long) -> StabilizationEffect.Frame?,
+    val canvasAt: (Long) -> PreviewCanvasFrame
 ) {
     fun asEffects(stages: Set<PreviewEffectStage>): List<Effect> = buildList {
+        if (PreviewEffectStage.Stabilization in stages) {
+            add(PreviewEffectStage.Stabilization.track(StabilizationEffect.live(stabilizationAt)))
+        }
         if (PreviewEffectStage.Color in stages) {
             add(PreviewEffectStage.Color.track(ColorAdjustEffect.live(colorAt)))
         }
         if (PreviewEffectStage.Adjustments in stages) {
             add(PreviewEffectStage.Adjustments.track(AdjustmentLayersEffect.live(adjustmentsAt)))
         }
-        if (PreviewEffectStage.Stabilization in stages) {
-            add(PreviewEffectStage.Stabilization.track(StabilizationEffect.live(stabilizationAt)))
+        if (PreviewEffectStage.Canvas in stages) {
+            add(PreviewEffectStage.Canvas.track(PreviewCanvasEffect(canvasAt)))
         }
     }
 }
@@ -64,8 +71,19 @@ internal class PreviewRenderState {
 
     private data class Snapshot(
         val clips: Map<PreviewSlot, ClipState> = emptyMap(),
-        val layers: List<AdjustmentLayer> = emptyList()
+        val layers: List<AdjustmentLayer> = emptyList(),
+        val ratio: Float = 0f,
+        val background: FrameBackground = FrameBackground()
     )
+
+    private data class Draft(
+        val projectId: String,
+        val clipId: String,
+        val transform: TransformKeyframe
+    )
+
+    @Volatile
+    private var draft: Draft? = null
 
     @Volatile
     private var snapshot = Snapshot()
@@ -74,7 +92,9 @@ internal class PreviewRenderState {
         timeline: PreviewTimeline,
         slots: List<PreviewSlot>,
         analyses: Map<String, MotionAnalysis>,
-        layers: List<AdjustmentLayer>
+        layers: List<AdjustmentLayer>,
+        ratio: Float = 0f,
+        background: FrameBackground = FrameBackground()
     ) {
         val previous = snapshot
         val next = slots.withIndex().associate { (index, slot) ->
@@ -82,7 +102,18 @@ internal class PreviewRenderState {
             val motion = motionFor(clip, analyses[clip.uri], previous.clips[slot])
             slot to ClipState(timeline, index, motion)
         }
-        snapshot = Snapshot(next, layers.toList())
+        snapshot = Snapshot(next, layers.toList(), ratio, background)
+    }
+
+    fun setDraft(projectId: String?, clipId: String?, transform: TransformKeyframe?): Boolean {
+        val next = if (projectId != null && clipId != null && transform != null) {
+            Draft(projectId, clipId, transform)
+        } else {
+            null
+        }
+        if (draft == next) return false
+        draft = next
+        return true
     }
 
     private fun motionFor(clip: Clip, analysis: MotionAnalysis?, previous: ClipState?): Motion? {
@@ -122,8 +153,31 @@ internal class PreviewRenderState {
             stabilizationAt = { us ->
                 val clip = activeSnapshot().clips.getValue(slot)
                 clip.stabilizationAt(clock.sourceMs(us))
+            },
+            canvasAt = { us ->
+                canvasFrame(activeSnapshot(), slot, clock.sourceMs(us))
             }
         )
+    }
+
+    private fun canvasFrame(
+        current: Snapshot,
+        slot: PreviewSlot,
+        sourceMs: Long
+    ): PreviewCanvasFrame {
+        val state = current.clips.getValue(slot)
+        val clip = state.clip
+        val key =
+            draft?.takeIf { it.projectId == slot.projectId && it.clipId == slot.id }?.transform
+                ?: Timeline.keyframe(clip, sourceMs)
+        val local = state.projectMs(sourceMs) - state.timeline.starts[state.index]
+        val fade = minOf(clip.fadeMs, clip.durationMs / 2)
+        val gain = if (fade > 0) {
+            (minOf(local, clip.durationMs - local).toFloat() / fade).coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+        return PreviewCanvasFrame(current.ratio, current.background, clip.orientation, key, gain)
     }
 
     private fun ClipState.stabilizationAt(sourceMs: Long): StabilizationEffect.Frame? {
