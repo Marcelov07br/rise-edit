@@ -130,13 +130,15 @@ class MotionSmoothingTest {
     }
 
     @Test fun warpVelocitiesFollowTrajectorySlope() {
-        val samples = (0..50).map { MotionSample(it * 33L, Pose(it * 2.0, -it * 0.5, 0.001 * it)) }
+        val samples = listOf(0L, 17L, 33L, 66L, 87L, 121L).map { time ->
+            MotionSample(time, Pose(time * 0.08, time * -0.02, time * 0.0001))
+        }
         val velocities = MotionSmoother.warpVelocities(samples, 640, 360)
-        // Central difference of a linear trajectory: one step per sample.
+        // The same displacement over a 15 ms readout, independent of adjacent frame intervals.
         (1 until samples.size - 1).forEach {
-            assertEquals(2.0, velocities[it].x, 1e-9)
-            assertEquals(-0.5, velocities[it].y, 1e-9)
-            assertEquals(0.001, velocities[it].angle, 1e-9)
+            assertEquals(1.2, velocities[it].x, 1e-9)
+            assertEquals(-0.3, velocities[it].y, 1e-9)
+            assertEquals(0.0015, velocities[it].angle, 1e-9)
         }
         // Trajectory ends have no neighbor on one side.
         assertEquals(0.0, velocities.first().x, 1e-9)
@@ -213,6 +215,65 @@ class MotionSmoothingTest {
             10_000
         )
         val midway = MotionSmoother.at(corrections, 5 * 33L + 16)
-        assertEquals(3.0, midway.velocity.x, 1e-9)
+        assertEquals(3 * MotionSmoother.SENSOR_READOUT_MS / 33, midway.velocity.x, 1e-9)
+    }
+
+    @Test fun reflectedGaussianPreservesASteadyPanAtIrregularEdges() {
+        val samples = listOf(10L, 27L, 59L, 180L, 194L, 320L).map {
+            MotionSample(it, Pose(it * 0.04, it * -0.03, it * 0.0002))
+        }
+        MotionGaussian.poses(samples, 200.0).zip(samples).forEach { (pose, sample) ->
+            assertEquals(sample.pose.x, pose.x, 1e-9)
+            assertEquals(sample.pose.y, pose.y, 1e-9)
+            assertEquals(sample.pose.angle, pose.angle, 1e-9)
+        }
+    }
+
+    @Test fun cropCompressionEasesIntoTheLimitWithoutCrossingIt() {
+        fun corrected(x: Double) = MotionSmoother.bounded(Pose(x), 200, 100, 1.2).x
+        assertEquals(16.0, corrected(16.0), 1e-9)
+        assertTrue(corrected(20.0) in 17.0..20.0)
+        assertTrue(corrected(21.0) - corrected(20.0) in 0.0..0.5)
+        assertTrue(corrected(25.0) < 20.0)
+        assertTrue(corrected(90.0) <= 20.0)
+    }
+
+    @Test fun cropContainsRigidAndWarpTogetherEvenNearTheLimit() {
+        val samples = listOf(0L, 16L, 33L, 49L, 66L).map {
+            MotionSample(it, Pose(it * 1.5, it * 0.7, it * 0.005))
+        }
+        val settings = Stabilization(
+            enabled = true,
+            goal = MotionGoal.FIXED,
+            strength = 1.0,
+            maxZoom = 1.1,
+            method = StabilizeMethod.WARP,
+            rollingShutter = 1.0
+        )
+        val corrections = MotionSmoother.corrections(
+            MotionAnalysis(640, 360, samples),
+            settings,
+            0,
+            66
+        )
+        corrections.forEach {
+            val extra = MotionSmoother.warpExtras(it.velocity, 640, 360, settings.warpAmount)
+            assertTrue(
+                MotionSmoother.requiredZoom(it.pose, 640, 360, extra.first, extra.second) <=
+                    it.zoom + 1e-9
+            )
+        }
+    }
+
+    @Test fun zoomEasingDoesNotCarryCropAcrossASegmentBreak() {
+        val corrections = listOf(
+            Correction(0, Pose(40.0), segment = 0),
+            Correction(33, Pose(40.0), segment = 0),
+            Correction(66, Pose(), segment = 1),
+            Correction(99, Pose(), segment = 1)
+        )
+        val zooms = MotionSmoother.easedZoom(corrections, 640, 360, 1.25, 500.0)
+        assertEquals(1.125, zooms[1], 1e-9)
+        assertEquals(1.0, zooms[2], 1e-9)
     }
 }

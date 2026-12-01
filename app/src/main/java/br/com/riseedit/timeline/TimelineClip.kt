@@ -8,11 +8,13 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -25,16 +27,19 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import br.com.riseedit.MediaThumbnail
+import br.com.riseedit.MotionAnalysisProgress
 import br.com.riseedit.RiseWhite
 
 @Composable
 internal fun BoxScope.TimelineClip(
     entry: TimelineEntry,
     ui: TimelineUiState,
-    actions: TimelineActions
+    actions: TimelineActions,
+    motion: MotionAnalysisProgress? = null
 ) {
     TimelinePerfProbe.clipCalls++
     val density = LocalDensity.current.density
@@ -48,14 +53,7 @@ internal fun BoxScope.TimelineClip(
         Modifier.offset(x = (visibleLeft / density).dp)
             .width(((visibleRight - visibleLeft) / density).dp).fillMaxHeight()
             .clip(RoundedCornerShape(6.dp)).background(entry.color.copy(alpha = 0.3f))
-            .semantics {
-                val selection = if (entry.selected) ", selecionado" else ""
-                contentDescription = "Clipe ${entry.name}$selection"
-                onClick("Selecionar clipe") {
-                    actions.select(entry)
-                    true
-                }
-            }
+            .clipSemantics(entry, actions, motion)
     ) {
         ClipBackground(
             entry,
@@ -73,6 +71,7 @@ internal fun BoxScope.TimelineClip(
                 .background(Color.Black.copy(alpha = 0.6f)).padding(3.dp)
         )
         KeyDiamonds(entry, left - visibleLeft, ui.viewport.pixelsPerSecond)
+        ClipAnalysisProgress(motion?.fraction)
         Box(
             Modifier.fillMaxSize().border(
                 if (entry.selected) 2.dp else if (ui.hoverId == entry.id) 1.5.dp else 1.dp,
@@ -91,6 +90,32 @@ internal fun BoxScope.TimelineClip(
         if (left in 0.0..ui.viewport.widthPx) TrimHandle(left.toFloat(), "Aresta inicial")
         if (right in 0.0..ui.viewport.widthPx) TrimHandle(right.toFloat(), "Aresta final")
     }
+}
+
+private fun Modifier.clipSemantics(
+    entry: TimelineEntry,
+    actions: TimelineActions,
+    motion: MotionAnalysisProgress?
+): Modifier = semantics {
+    val selection = if (entry.selected) ", selecionado" else ""
+    contentDescription = "Clipe ${entry.name}$selection"
+    if (motion != null) {
+        stateDescription = motion.fraction?.let { "Análise ${(it * 100).toInt()}%" }
+            ?: "Na fila de análise"
+    }
+    onClick("Selecionar clipe") {
+        actions.select(entry)
+        true
+    }
+}
+
+@Composable
+private fun BoxScope.ClipAnalysisProgress(fraction: Float?) {
+    if (fraction == null) return
+    LinearProgressIndicator(
+        progress = { fraction },
+        modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().height(3.dp)
+    )
 }
 
 /**

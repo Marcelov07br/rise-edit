@@ -435,6 +435,7 @@ private fun BoxScope.PreviewStatus(
         )
     }
     val notice = when {
+        state.motionAnalyses.values.any { it.previewPaused } -> "Prévia pausada durante a análise"
         state.previewFault != null || clip == null -> null
         vm.previewLimitedEffects -> "Prévia com efeitos limitados"
         items.any { it is PreviewItem.Overlay } -> "Camada de vídeo em miniatura"

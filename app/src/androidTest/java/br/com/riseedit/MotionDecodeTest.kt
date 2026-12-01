@@ -3,13 +3,22 @@ package br.com.riseedit
 import android.net.Uri
 import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
+import br.com.riseedit.core.MotionAnalysis
 import br.com.riseedit.motion.CodecFrameSource
+import br.com.riseedit.motion.FeatureTracker
+import br.com.riseedit.motion.MotionAnalysisCache
 import java.io.File
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.opencv.android.OpenCVLoader
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.Point
+import org.opencv.core.Scalar
+import org.opencv.imgproc.Imgproc
 
 /** Sequential MediaCodec luma decode used by stabilization analysis, across the codec corpus. */
 class MotionDecodeTest {
@@ -30,7 +39,7 @@ class MotionDecodeTest {
         var height = 0
         var last = -1L
         val started = System.nanoTime()
-        CodecFrameSource(instrumentation.targetContext, fixture(asset), 0).read(30, {
+        CodecFrameSource(instrumentation.targetContext, fixture(asset), 0).read(15, {
         }) { time, gray ->
             assertTrue("frame times must increase", time > last)
             last = time
@@ -93,9 +102,53 @@ class MotionDecodeTest {
         analyzer.analysisFlow(clip).collect { second += it }
         val done = second.last() as br.com.riseedit.core.MotionAnalysisEvent.Finished
         assertTrue(done.fromCache)
+        assertEquals(MotionAnalysis.VERSION, done.analysis.version)
+        assertTrue(done.analysis.samples.drop(1).any { it.confidence in 0.01..1.0 })
         assertEquals(
             (first.last() as br.com.riseedit.core.MotionAnalysisEvent.Finished).analysis,
             done.analysis
         )
+    }
+
+    @Test fun cacheReadsOlderAnalysesAndRoundTripsVersionThreeMetadata() {
+        val old = JSONObject(
+            """{"width":360,"height":640,"unreliable":0,"samples":[[0,0,0,0,0]]}"""
+        )
+        val legacy = MotionAnalysisCache.decode(old)
+        assertEquals(2, legacy.version)
+        assertEquals(1.0, legacy.samples.single().confidence, 0.0)
+        val updated = legacy.copy(
+            version = MotionAnalysis.VERSION,
+            rotationDegrees = 90,
+            samples = legacy.samples.map { it.copy(confidence = 0.7) }
+        )
+        assertEquals(updated, MotionAnalysisCache.decode(MotionAnalysisCache.encode(updated)))
+        assertTrue(updated.matchesAspect(360.0 / 640))
+        assertTrue(!updated.matchesAspect(640.0 / 360))
+    }
+
+    @Test fun gridTracksMotionAcrossTheFrameWithConfidence() {
+        assertTrue(OpenCVLoader.initLocal())
+        val first = Mat.zeros(192, 320, CvType.CV_8UC1)
+        val second = Mat()
+        val shift = Mat(2, 3, CvType.CV_64F)
+        try {
+            for (y in 14..175 step 17) {
+                for (x in 13..300 step 19) {
+                    val point = Point(x + (y % 5).toDouble(), y + (x % 7).toDouble())
+                    Imgproc.circle(first, point, 3 + (x + y) % 3, Scalar(200.0), -1)
+                }
+            }
+            shift.put(0, 0, 1.0, 0.0, 3.0, 0.0, 1.0, -2.0)
+            Imgproc.warpAffine(first, second, shift, first.size())
+            val fit = requireNotNull(FeatureTracker.estimate(first, second))
+            assertEquals(3.0, fit.pose.x, 0.4)
+            assertEquals(-2.0, fit.pose.y, 0.4)
+            assertTrue(fit.confidence > 0.7)
+        } finally {
+            first.release()
+            second.release()
+            shift.release()
+        }
     }
 }

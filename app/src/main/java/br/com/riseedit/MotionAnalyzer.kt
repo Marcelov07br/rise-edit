@@ -13,6 +13,7 @@ import br.com.riseedit.core.MotionAnalysisEvent
 import br.com.riseedit.core.MotionSample
 import br.com.riseedit.core.MotionTracking
 import br.com.riseedit.diagnostics.Diagnostics
+import br.com.riseedit.motion.AnalysisGeometry
 import br.com.riseedit.motion.CodecFrameSource
 import br.com.riseedit.motion.FeatureTracker
 import br.com.riseedit.motion.GrayFrameSource
@@ -38,18 +39,26 @@ class MotionAnalyzer(
     private val cache: MotionAnalysisCache? = MotionAnalysisCache(context)
 ) {
     fun analysisFlow(clip: Clip): Flow<MotionAnalysisEvent> = channelFlow {
-        val cached = cache?.load(clip.uri)
+        val (uri, geometry) = analysisInput(clip)
+        val cached = cache?.load(clip.uri, uri.toString(), geometry)
         if (cached != null) {
             send(MotionAnalysisEvent.Finished(cached, fromCache = true))
             return@channelFlow
         }
         val startedMs = SystemClock.elapsedRealtime()
-        val analysis = analyzeUncached(clip) { trySend(MotionAnalysisEvent.Progress(it)) }
+        var lastPercent = -1
+        val analysis = analyzeUncached(clip, uri, geometry) { fraction ->
+            val percent = (fraction * 100).toInt()
+            if (percent != lastPercent) {
+                lastPercent = percent
+                trySend(MotionAnalysisEvent.Progress(fraction))
+            }
+        }
         Diagnostics.performance.motionAnalysis(
             SystemClock.elapsedRealtime() - startedMs,
             clip.sourceDurationMs
         )
-        runCatching { cache?.save(clip.uri, analysis) }
+        runCatching { cache?.save(clip.uri, uri.toString(), analysis) }
         send(MotionAnalysisEvent.Finished(analysis, fromCache = false))
     }.buffer(Channel.CONFLATED).flowOn(Dispatchers.Default)
 
@@ -65,17 +74,17 @@ class MotionAnalyzer(
         return requireNotNull(result)
     }
 
-    private suspend fun analyzeUncached(clip: Clip, progress: (Float) -> Unit): MotionAnalysis {
+    private suspend fun analyzeUncached(
+        clip: Clip,
+        uri: Uri,
+        geometry: AnalysisGeometry,
+        progress: (Float) -> Unit
+    ): MotionAnalysis {
         check(OpenCVLoader.initLocal()) { "OpenCV não pôde iniciar neste aparelho." }
         require(clip.sourceDurationMs <= MAX_DURATION_MS) {
             "Nesta versão, analise vídeos de até 20 minutos."
         }
-        val uri = Uri.parse(clip.effectiveUri(preferProxy = true))
-        val fast = CodecFrameSource(
-            context,
-            uri,
-            clip.sourceInfo?.rotationDegrees ?: rotationOf(uri)
-        )
+        val fast = CodecFrameSource(context, uri, geometry.rotationDegrees ?: 0)
         return try {
             track(fast, clip, progress)
         } catch (e: CancellationException) {
@@ -89,7 +98,11 @@ class MotionAnalyzer(
             require(clip.sourceDurationMs <= LEGACY_MAX_DURATION_MS) {
                 "Este aparelho não decodificou o vídeo em sequência; analise trechos de até 2 minutos."
             }
-            track(RetrieverFrameSource(context, uri, clip.sourceDurationMs), clip, progress)
+            track(
+                RetrieverFrameSource(context, uri, clip.sourceDurationMs, geometry),
+                clip,
+                progress
+            )
         }
     }
 
@@ -98,7 +111,7 @@ class MotionAnalyzer(
         clip: Clip,
         progress: (Float) -> Unit
     ): MotionAnalysis {
-        var previous: Mat? = null
+        val previous = Mat()
         var firstMs = -1L
         val deltas = mutableListOf<FrameDelta>()
         var width = 0
@@ -107,20 +120,16 @@ class MotionAnalyzer(
             source.read(MIN_INTERVAL_MS, progress) { timeMs, gray ->
                 width = gray.cols()
                 height = gray.rows()
-                val prev = previous
-                if (prev ==
-                    null
-                ) {
+                if (previous.empty()) {
                     firstMs = timeMs
                 } else {
-                    deltas +=
-                        FrameDelta(timeMs, FeatureTracker.estimate(prev, gray))
+                    val match = FeatureTracker.estimate(previous, gray)
+                    deltas += FrameDelta(timeMs, match?.pose, match?.confidence ?: 0.0)
                 }
-                prev?.release()
-                previous = gray.clone()
+                gray.copyTo(previous)
             }
         } finally {
-            previous?.release()
+            previous.release()
         }
         check(firstMs >= 0 && width > 0) { "Nenhum quadro decodificado." }
         val unreliable = deltas.count { it.delta == null }
@@ -135,28 +144,56 @@ class MotionAnalyzer(
             clip.sourceDurationMs
         ) {
             samples +=
-                MotionSample(clip.sourceDurationMs, last.pose, last.segment)
+                MotionSample(clip.sourceDurationMs, last.pose, last.segment, confidence = 0.0)
         }
-        return MotionAnalysis(width, height, samples, unreliable)
+        return MotionAnalysis(
+            width,
+            height,
+            samples,
+            unreliable,
+            source.geometry.aspect ?: width.toDouble() / height,
+            source.geometry.rotationDegrees
+        )
     }
 
-    private fun rotationOf(uri: Uri): Int = runCatching {
+    private fun analysisInput(clip: Clip): Pair<Uri, AnalysisGeometry> {
+        val uri = Uri.parse(clip.effectiveUri(preferProxy = true))
+        val geometry = geometryOf(clip, uri)
+        val info = clip.sourceInfo
+        if (uri.toString() == clip.uri || clip.proxyRequired || info == null) return uri to geometry
+        val original = AnalysisGeometry.from(info.width, info.height, info.rotationDegrees)
+        val aspect = geometry.aspect
+        if (aspect == null || original.aspect == null || aspect / original.aspect in 0.9..1.1) {
+            return uri to geometry
+        }
+        return Uri.parse(clip.uri) to original
+    }
+
+    private fun geometryOf(clip: Clip, uri: Uri): AnalysisGeometry = runCatching {
         MediaMetadataRetriever().run {
             try {
                 setDataSource(context, uri)
-                extractMetadata(
-                    MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
-                )?.toIntOrNull()
-                    ?: 0
+                AnalysisGeometry.from(
+                    extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
+                        ?: 0,
+                    extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
+                        ?: 0,
+                    extractMetadata(
+                        MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
+                    )?.toIntOrNull()
+                )
             } finally {
                 release()
             }
         }
-    }.getOrDefault(0)
+    }.getOrElse {
+        val info = clip.sourceInfo.takeIf { uri.toString() == clip.uri }
+        AnalysisGeometry.from(info?.width ?: 0, info?.height ?: 0, info?.rotationDegrees)
+    }
 
     private companion object {
         const val TAG = "RiseMotion"
-        const val MIN_INTERVAL_MS = 30L
+        const val MIN_INTERVAL_MS = 15L
         const val MAX_DURATION_MS = 20 * 60_000L
         const val LEGACY_MAX_DURATION_MS = 120_000L
     }

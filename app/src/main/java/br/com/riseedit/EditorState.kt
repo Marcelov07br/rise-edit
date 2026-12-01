@@ -16,6 +16,7 @@ data class EditorState(
     val messageUndo: Boolean = false,
     val attributeDialog: AttributeDialog? = null,
     val analyzed: Set<String> = emptySet(),
+    val motionAnalyses: Map<String, MotionAnalysisProgress> = emptyMap(),
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val selectionId: String? = null,
@@ -41,6 +42,8 @@ data class EditorState(
         }
     }
 }
+
+data class MotionAnalysisProgress(val fraction: Float? = null, val previewPaused: Boolean = false)
 
 /** Copy/paste attribute checklist: [paste] false = copying from the selected clip. */
 data class AttributeDialog(

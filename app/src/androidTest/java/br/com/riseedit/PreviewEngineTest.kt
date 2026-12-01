@@ -75,6 +75,35 @@ class PreviewEngineTest {
     }
 
     @Test
+    fun decoderReservationKeepsEditsAndSeeksAvailable() = withFixture { uri ->
+        val first = clip(uri, "First", 0, 1_000)
+        val second = clip(uri, "Second", 1_000, 2_500)
+        val project = Project(listOf(first, second))
+        PreviewSession().use { session ->
+            session.awaitFrame("Before analysis reserves the decoder", 0) {
+                it.update(project, emptyMap(), emptyMap(), 0)
+            }
+            val trimmed = second.trim(1_200, 2_500)
+            val edited = project.copy(clips = listOf(first, trimmed))
+            onMain {
+                val engine = session.engine
+                engine.reserveDecoder()
+                engine.seek(1_300)
+                engine.update(edited, emptyMap(), emptyMap(), 1_300)
+                assertEquals(trimmed.id, engine.activeClip?.id)
+                assertEquals(1_500L, engine.activeSourceMs)
+                assertEquals(Player.STATE_IDLE, engine.player.playbackState)
+                engine.returnDecoder()
+            }
+            session.awaitFrame("Preview returns at the edited playhead", 1) {
+                it.update(edited, emptyMap(), emptyMap(), 1_300)
+            }
+            session.assertPosition(1_300, trimmed, 1_500)
+            session.assertNoPlaybackErrors()
+        }
+    }
+
+    @Test
     fun trimmingTheNextClipKeepsTheCurrentPlaylistPeriod() = withFixture { uri ->
         val first = clip(uri, "Current", 500, 1_500)
         val next = clip(uri, "Next", 1_600, 2_600)

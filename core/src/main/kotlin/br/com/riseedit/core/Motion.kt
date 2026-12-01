@@ -2,6 +2,7 @@ package br.com.riseedit.core
 
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.expm1
 import kotlin.math.max
 import kotlin.math.sin
 
@@ -18,25 +19,39 @@ data class Pose(val x: Double = 0.0, val y: Double = 0.0, val angle: Double = 0.
     fun scaled(factor: Double) = Pose(x * factor, y * factor, angle * factor)
 }
 
-data class MotionSample(val timeMs: Long, val pose: Pose, val segment: Int = 0)
+data class MotionSample(
+    val timeMs: Long,
+    val pose: Pose,
+    val segment: Int = 0,
+    val confidence: Double = 1.0
+)
 
 data class MotionAnalysis(
     val width: Int,
     val height: Int,
     val samples: List<MotionSample>,
-    val unreliableFrames: Int = 0
+    val unreliableFrames: Int = 0,
+    val sourceAspect: Double = width.toDouble() / height,
+    val rotationDegrees: Int? = null,
+    val version: Int = VERSION
 ) {
     init {
         require(width > 0 && height > 0 && samples.isNotEmpty())
-        require(samples.zipWithNext().all { (a, b) -> a.timeMs < b.timeMs })
+        require(sourceAspect.isFinite() && sourceAspect > 0)
+        require((1 until samples.size).all { samples[it - 1].timeMs < samples[it].timeMs })
+    }
+
+    fun matchesAspect(aspect: Double): Boolean = aspect / sourceAspect in 0.9..1.1
+
+    companion object {
+        const val VERSION = 3
     }
 }
 
 /**
  * Correction pose plus the crop zoom needed at this instant (eased, never above maxZoom).
- * [velocity] is the raw trajectory slope at this sample (analysis pixels per sample): the
- * frame-to-frame motion the sensor captures progressively, i.e. the rolling-shutter/wobble
- * source that the per-line WARP correction undoes. Zero at segment borders.
+ * [velocity] is the trajectory displacement over the assumed sensor readout time, in analysis
+ * pixels and radians. The warp applies it progressively down each frame. Zero at segment borders.
  */
 data class Correction(
     val timeMs: Long,
@@ -47,7 +62,11 @@ data class Correction(
 )
 
 /** Frame-to-frame motion measured by an analyzer; [delta] is null when tracking failed. */
-data class FrameDelta(val timeMs: Long, val delta: Pose?)
+data class FrameDelta(
+    val timeMs: Long,
+    val delta: Pose?,
+    val confidence: Double = if (delta == null) 0.0 else 1.0
+)
 
 /** Progress events of a motion analysis, independent of any UI toolkit. */
 sealed interface MotionAnalysisEvent {
@@ -57,7 +76,7 @@ sealed interface MotionAnalysisEvent {
 }
 
 object MotionSmoother {
-    /** Trajectory analysis is immutable. All user settings are applied afterwards. O(n). */
+    /** Trajectory analysis is immutable. User settings are applied independently per segment. */
     fun corrections(
         analysis: MotionAnalysis,
         settings: Stabilization,
@@ -76,19 +95,38 @@ object MotionSmoother {
                 List(samples.size) { Pose() }
             }
         val poses = ArrayList<Correction>(samples.size)
-        segmentRanges(samples).forEach { range ->
+        segmentRanges(samples.size) { samples[it].segment }.forEach { range ->
             val part = samples.subList(range.first, range.last + 1)
             val targets =
                 if (settings.goal == MotionGoal.FIXED) {
                     List(part.size) { part.first().pose }
                 } else {
-                    smoothPoses(part, radiusMs)
+                    MotionGaussian.poses(part, radiusMs)
                 }
             part.forEachIndexed { i, sample ->
                 val index = range.first + i
                 val desired = targets[i].compose(sample.pose.inverse()).scaled(settings.strength)
-                val pose = bounded(desired, analysis.width, analysis.height, settings.maxZoom)
-                poses += Correction(sample.timeMs, pose, sample.segment, 1.0, velocities[index])
+                val velocity = velocities[index]
+                val (extraX, extraY) = warpExtras(
+                    velocity,
+                    analysis.width,
+                    analysis.height,
+                    settings.warpAmount
+                )
+                val factor = cropScale(
+                    desired,
+                    analysis.width,
+                    analysis.height,
+                    settings.maxZoom,
+                    extraX,
+                    extraY
+                )
+                poses += Correction(
+                    sample.timeMs,
+                    desired.scaled(factor),
+                    sample.segment,
+                    velocity = velocity.scaled(factor)
+                )
             }
         }
         val zooms =
@@ -103,12 +141,7 @@ object MotionSmoother {
         return poses.mapIndexed { i, c -> c.copy(zoom = zooms[i]) }
     }
 
-    /**
-     * Crop zoom over time: a running maximum of the required zoom over ±[radiusMs], then a box
-     * average over the same radius. The average of maxima that each cover the instant is never
-     * below the instant's requirement, so borders stay hidden while transitions ease in and out.
-     * [warpAmount] widens the requirement by the per-line warp reach so WARP never shows borders.
-     */
+    /** Ease the crop within each segment, while keeping every corrected frame covered. */
     fun easedZoom(
         corrections: List<Correction>,
         width: Int,
@@ -117,46 +150,56 @@ object MotionSmoother {
         radiusMs: Double,
         warpAmount: Double = 0.0
     ): DoubleArray {
-        val times = LongArray(corrections.size) { corrections[it].timeMs }
-        val required =
-            DoubleArray(corrections.size) {
-                warpExtras(corrections[it].velocity, width, height, warpAmount).let { e ->
-                    requiredZoom(corrections[it].pose, width, height, e.first, e.second)
-                }
+        val output = DoubleArray(corrections.size)
+        val limit = max(1.0, maxZoom)
+        for (range in segmentRanges(corrections.size) { corrections[it].segment }) {
+            val times = LongArray(range.count()) { corrections[range.first + it].timeMs }
+            val required = DoubleArray(times.size) {
+                val correction = corrections[range.first + it]
+                val (extraX, extraY) = warpExtras(correction.velocity, width, height, warpAmount)
+                requiredZoom(correction.pose, width, height, extraX, extraY)
             }
-        val peaks = SlidingWindow.max(times, required, radiusMs)
-        val eased = SlidingWindow.mean(times, peaks, radiusMs)
-        return DoubleArray(eased.size) { eased[it].coerceIn(1.0, max(1.0, maxZoom)) }
+            val peaks = SlidingWindow.max(times, required, radiusMs)
+            val ramp = SlidingWindow.mean(times, peaks, radiusMs / 2)
+            val eased = SlidingWindow.mean(times, ramp, radiusMs / 2)
+            eased.forEachIndexed { i, zoom ->
+                output[range.first + i] = max(zoom, required[i]).coerceIn(1.0, limit)
+            }
+        }
+        return output
     }
 
-    /**
-     * Raw trajectory slope per sample (central difference, analysis pixels/sample), zeroed at
-     * segment borders where the tracker reset makes the difference meaningless. Magnitudes are
-     * capped at [VELOCITY_CAP] of the frame per sample so a single bad estimate cannot tear the
-     * warp; RANSAC already rejects most outliers, this is the second line of defense.
-     */
-    internal fun warpVelocities(
-        samples: List<MotionSample>,
-        width: Int,
-        height: Int
-    ): List<Pose> = List(samples.size) { i ->
-        val s = samples[i]
-        val prev = samples.getOrNull(i - 1)
-        val next = samples.getOrNull(i + 1)
-        if (prev == null ||
-            next == null ||
-            prev.segment != s.segment ||
-            next.segment != s.segment
-        ) {
-            Pose()
-        } else {
-            Pose(
-                ((next.pose.x - prev.pose.x) / 2).coerceIn(-VELOCITY_CAP * width, VELOCITY_CAP * width),
-                ((next.pose.y - prev.pose.y) / 2).coerceIn(-VELOCITY_CAP * height, VELOCITY_CAP * height),
-                ((next.pose.angle - prev.pose.angle) / 2).coerceIn(-VELOCITY_CAP, VELOCITY_CAP)
-            )
+    /** Central temporal derivative, integrated over a typical mobile sensor readout. */
+    internal fun warpVelocities(samples: List<MotionSample>, width: Int, height: Int): List<Pose> =
+        List(samples.size) { i ->
+            val sample = samples[i]
+            val prev = samples.getOrNull(i - 1)
+            val next = samples.getOrNull(i + 1)
+            if (prev == null ||
+                next == null ||
+                prev.segment != sample.segment ||
+                next.segment != sample.segment
+            ) {
+                Pose()
+            } else {
+                val confidence = minOf(prev.confidence, sample.confidence, next.confidence)
+                val readout = SENSOR_READOUT_MS * confidence / (next.timeMs - prev.timeMs)
+                Pose(
+                    ((next.pose.x - prev.pose.x) * readout).coerceIn(
+                        -VELOCITY_CAP * width,
+                        VELOCITY_CAP * width
+                    ),
+                    ((next.pose.y - prev.pose.y) * readout).coerceIn(
+                        -VELOCITY_CAP * height,
+                        VELOCITY_CAP * height
+                    ),
+                    ((next.pose.angle - prev.pose.angle) * readout).coerceIn(
+                        -VELOCITY_CAP,
+                        VELOCITY_CAP
+                    )
+                )
+            }
         }
-    }
 
     /**
      * Max per-line warp displacement in pixels: the RS shear moves the top/bottom edge by
@@ -168,51 +211,38 @@ object MotionSmoother {
         width: Int,
         height: Int,
         amount: Double
-    ): Pair<Double, Double> =
-        (
-            abs(velocity.x) * amount + abs(velocity.angle) * amount * height / 2
-            ) to (abs(velocity.y) * amount)
+    ): Pair<Double, Double> = (
+        abs(velocity.x) * amount + abs(velocity.angle) * amount * height / 2
+        ) to (abs(velocity.y) * amount)
 
-    /** Triangular (two-pass box) low-pass of the trajectory, linear in the number of samples. */
-    private fun smoothPoses(part: List<MotionSample>, radiusMs: Double): List<Pose> {
-        val times = LongArray(part.size) { part[it].timeMs }
-        fun channel(value: (Pose) -> Double): DoubleArray {
-            val raw = DoubleArray(part.size) { value(part[it].pose) }
-            return SlidingWindow.mean(
-                times,
-                SlidingWindow.mean(times, raw, radiusMs / 2),
-                radiusMs / 2
-            )
-        }
-        val x = channel { it.x }
-        val y = channel { it.y }
-        val angle = channel { it.angle }
-        return List(part.size) { Pose(x[it], y[it], angle[it]) }
-    }
+    /** Reduce correction gradually as it approaches the available crop. */
+    fun bounded(pose: Pose, width: Int, height: Int, zoom: Double): Pose =
+        pose.scaled(cropScale(pose, width, height, zoom, 0.0, 0.0))
 
-    private fun segmentRanges(samples: List<MotionSample>): List<IntRange> {
-        val ranges = mutableListOf<IntRange>()
-        var start = 0
-        for (i in 1..samples.size) {
-            if (i == samples.size || samples[i].segment != samples[start].segment) {
-                ranges += start until i
-                start = i
-            }
-        }
-        return ranges
-    }
-
-    /** Reduce correction instead of exceeding the chosen zoom or introducing black borders. */
-    fun bounded(pose: Pose, width: Int, height: Int, zoom: Double): Pose {
-        fun fits(factor: Double) = requiredZoom(pose.scaled(factor), width, height) <= zoom
-        if (fits(1.0)) return pose
+    private fun cropScale(
+        pose: Pose,
+        width: Int,
+        height: Int,
+        zoom: Double,
+        extraX: Double,
+        extraY: Double
+    ): Double {
+        fun requirement(factor: Double) =
+            requiredZoom(pose.scaled(factor), width, height, extraX * factor, extraY * factor)
+        val budget = (zoom - 1.0).coerceAtLeast(0.0)
+        if (budget == 0.0) return 0.0
+        val knee = budget * CROP_KNEE
+        val needed = requirement(1.0) - 1.0
+        if (needed <= knee) return 1.0
+        val room = budget - knee
+        val target = 1.0 + knee - room * expm1(-(needed - knee) / room)
         var lo = 0.0
         var hi = 1.0
         repeat(BISECTION_STEPS) {
             val mid = (lo + hi) / 2
-            if (fits(mid)) lo = mid else hi = mid
+            if (requirement(mid) <= target) lo = mid else hi = mid
         }
-        return pose.scaled(lo)
+        return lo
     }
 
     fun requiredZoom(
@@ -263,10 +293,12 @@ object MotionSmoother {
         return Correction(timeMs, pose, a.segment, mix(a.zoom, b.zoom), velocity)
     }
 
-    private const val BISECTION_STEPS = 30
+    private const val BISECTION_STEPS = 24
+    private const val CROP_KNEE = 0.85
+    internal const val SENSOR_READOUT_MS = 15.0
     private const val ZOOM_EASE_MS = 500.0
 
-    /** Per-sample trajectory slope cap, as a fraction of the frame per sample. */
+    /** Maximum displacement over a sensor readout, as a fraction of the frame. */
     internal const val VELOCITY_CAP = 0.05
 }
 
@@ -292,7 +324,7 @@ object MotionTracking {
             } else {
                 pose = delta.compose(pose)
             }
-            samples += MotionSample(deltas[i].timeMs, pose, segment)
+            samples += MotionSample(deltas[i].timeMs, pose, segment, deltas[i].confidence)
         }
         return samples
     }
@@ -330,6 +362,18 @@ object MotionTracking {
         }
         return out
     }
+}
+
+private inline fun segmentRanges(size: Int, segment: (Int) -> Int): List<IntRange> {
+    val ranges = mutableListOf<IntRange>()
+    var start = 0
+    for (i in 1..size) {
+        if (i == size || segment(i) != segment(start)) {
+            ranges += start until i
+            start = i
+        }
+    }
+    return ranges
 }
 
 /** O(n) sliding-window statistics over time-sorted samples with a ±radius window. */

@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.unit.sp
 import br.com.riseedit.EditorState
+import br.com.riseedit.MotionAnalysisProgress
 import br.com.riseedit.RiseMuted
 import br.com.riseedit.RiseSurface
 import br.com.riseedit.RiseSurfaceHigh
@@ -105,7 +106,7 @@ internal fun TimelineStage(
                     state.value.project.export.fps,
                     state.value.project.markers.map { it.color }
                 )
-                TimelineTrackList(lanes, laneIndex, ui, actions, scroll)
+                TimelineTrackList(lanes, laneIndex, ui, actions, scroll, s.motionAnalyses)
             }
             PlayheadNeedle(ui, state, density, Modifier.matchParentSize())
             ClipContextMenu(ui, actions, density)
@@ -163,7 +164,8 @@ private fun TimelineTrackList(
     index: LaneIndex,
     ui: TimelineUiState,
     actions: TimelineActions,
-    scroll: androidx.compose.foundation.ScrollState
+    scroll: androidx.compose.foundation.ScrollState,
+    motionAnalyses: Map<String, MotionAnalysisProgress>
 ) {
     Column(Modifier.verticalScroll(scroll)) {
         lanes.forEach { row ->
@@ -173,7 +175,11 @@ private fun TimelineTrackList(
             ) {
                 val v = ui.viewport
                 index.visible(row, v.timeAtPx(0.0), v.timeAtPx(v.widthPx)).sortedBy { it.selected }
-                    .forEach { androidx.compose.runtime.key(it.id) { TimelineClip(it, ui, actions) } }
+                    .forEach {
+                        androidx.compose.runtime.key(it.id) {
+                            TimelineClip(it, ui, actions, motionAnalyses[it.id])
+                        }
+                    }
             }
         }
         Box(Modifier.height(32.dp))

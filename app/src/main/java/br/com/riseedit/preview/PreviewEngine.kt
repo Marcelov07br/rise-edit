@@ -48,6 +48,7 @@ class PreviewEngine(
     private var scrubbing = false
     private var released = false
     private var scrubTarget: Long? = null
+    private var reservedPositionMs: Long? = null
     private val scrubber =
         ScrubSeeker({ ms -> guard { preview.seek(ms) } }, SystemClock::elapsedRealtime)
     private val scrubPendingState = mutableStateOf(false)
@@ -56,7 +57,8 @@ class PreviewEngine(
     val player: ExoPlayer get() = preview.player
     internal val rendersCanvas get() = preview.rendersCanvas
     internal val limitedEffects get() = recovery.effects.size < PreviewEffectStage.entries.size
-    val positionMs: Long get() = scrubTarget?.takeIf { scrubbing } ?: preview.positionMs
+    val positionMs: Long get() = reservedPositionMs ?: scrubTarget?.takeIf { scrubbing }
+        ?: preview.positionMs
     val durationMs: Long get() = timeline.durationMs
     val activeClip: Clip? get() = project.clips.getOrNull(playback.value.clipIndex)
     val activeSourceMs: Long get() = playback.value.sourceMs
@@ -86,7 +88,12 @@ class PreviewEngine(
         this.analyses = analyses.toMap()
         suppliedFaults = faults.toMap()
         if (project.clips.isEmpty()) playing = false
-        guard { prepare(positionMs.coerceIn(0, timeline.durationMs)) }
+        val position = positionMs.coerceIn(0, timeline.durationMs)
+        if (reservedPositionMs != null) {
+            reservedPositionMs = position
+        } else {
+            guard { prepare(position) }
+        }
         publishPlayhead()
     }
 
@@ -112,7 +119,9 @@ class PreviewEngine(
     fun seek(ms: Long) {
         if (released) return
         val target = ms.coerceIn(0, timeline.durationMs)
-        if (scrubbing) {
+        if (reservedPositionMs != null) {
+            reservedPositionMs = target
+        } else if (scrubbing) {
             scrubTarget = target
             scrubber.request(target)
             syncScrubPending()
@@ -123,7 +132,7 @@ class PreviewEngine(
     }
 
     fun scrubbing(enabled: Boolean) {
-        if (released || scrubbing == enabled) return
+        if (released || reservedPositionMs != null || scrubbing == enabled) return
         scrubbing = enabled
         guard {
             preview.scrubbing(enabled)
@@ -141,7 +150,7 @@ class PreviewEngine(
     }
 
     fun togglePlay() {
-        if (released || project.clips.isEmpty()) return
+        if (released || reservedPositionMs != null || project.clips.isEmpty()) return
         if (!playing &&
             (positionMs >= durationMs - 1 || player.playbackState == Player.STATE_ENDED)
         ) {
@@ -165,6 +174,21 @@ class PreviewEngine(
         if (!released) guard { preview.stop() }
     }
 
+    /** Release the preview codecs while the editor continues to own its timeline and position. */
+    internal fun reserveDecoder() {
+        if (released || reservedPositionMs != null) return
+        reservedPositionMs = positionMs
+        scrubbing = false
+        scrubTarget = null
+        scrubber.reset()
+        syncScrubPending()
+        pauseForProcessing()
+    }
+
+    internal fun returnDecoder() {
+        reservedPositionMs = null
+    }
+
     fun setMuted(enabled: Boolean) {
         muted = enabled
         if (!released) guard { preview.tick(muted) }
@@ -179,7 +203,7 @@ class PreviewEngine(
     }
 
     private fun updatePlayback() {
-        if (released) return
+        if (released || reservedPositionMs != null) return
         guard {
             preview.tick(muted)
             if (scrubbing) {
@@ -200,8 +224,8 @@ class PreviewEngine(
         playback.value = timeline.samplePlayhead(
             project.id,
             positionMs,
-            preview.takeUnless { scrubbing && scrubTarget != null },
-            player.isPlaying
+            preview.takeUnless { reservedPositionMs != null || (scrubbing && scrubTarget != null) },
+            reservedPositionMs == null && player.isPlaying
         ) { suppliedFaults[it] ?: runtimeFaults[it] }
     }
 
@@ -216,7 +240,7 @@ class PreviewEngine(
         PreviewPlaybackMetrics.attach(source)
         source.addListener(
             PreviewPlayerEvents(
-                isCurrent = { !released && source === player },
+                isCurrent = { !released && reservedPositionMs == null && source === player },
                 onError = ::failed,
                 onFrame = {
                     preview.frameRendered()

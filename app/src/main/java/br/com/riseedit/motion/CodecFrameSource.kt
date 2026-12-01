@@ -28,6 +28,8 @@ internal class CodecFrameSource(
     private val rotationDegrees: Int
 ) : GrayFrameSource {
     private var bytes = ByteArray(0)
+    override var geometry = AnalysisGeometry(rotationDegrees, null)
+        private set
 
     override suspend fun read(
         minIntervalMs: Long,
@@ -64,6 +66,8 @@ internal class CodecFrameSource(
                 } else {
                     rotationDegrees
                 }
+            // The Y plane is rotated below. Do not request a rotation from the decoder.
+            format.setInteger(MediaFormat.KEY_ROTATION, 0)
             format.setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
@@ -161,6 +165,9 @@ internal class CodecFrameSource(
         buffer.get(bytes, 0, count)
         if (count < needed) bytes.fill(0, count, needed)
         val crop = image.cropRect
+        if (geometry.aspect == null) {
+            geometry = AnalysisGeometry.from(crop.width(), crop.height(), rotation)
+        }
         val full = Mat(
             rows,
             rowStride / pixelStride,

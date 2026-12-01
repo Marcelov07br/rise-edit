@@ -3,6 +3,8 @@ package br.com.riseedit
 import android.content.Context
 import android.util.AtomicFile
 import br.com.riseedit.core.*
+import br.com.riseedit.motion.AnalysisGeometry
+import br.com.riseedit.motion.MotionAnalysisCache
 import java.io.File
 import java.security.MessageDigest
 import org.json.JSONArray
@@ -638,36 +640,27 @@ class ProjectStore(private val context: Context) {
     fun loadAnalysis(uri: String): MotionAnalysis? = runCatching {
         val file = analysisFile(uri)
         if (!file.baseFile.exists()) return null
-        val j = JSONObject(file.openRead().bufferedReader().use { it.readText() })
-        MotionAnalysis(
-            j.getInt("width"),
-            j.getInt("height"),
-            rows(j.getJSONArray("samples")).map {
-                MotionSample(
-                    it.getLong(0),
-                    Pose(it.getDouble(1), it.getDouble(2), it.getDouble(3)),
-                    it.getInt(4)
-                )
-            },
-            j.getInt("unreliable")
-        )
+        val json = JSONObject(file.openRead().bufferedReader().use { it.readText() })
+        MotionAnalysisCache.decode(json)
     }.getOrNull()
-    fun saveAnalysis(uri: String, a: MotionAnalysis) = write(
+    fun loadAnalyses(clips: List<Clip>): Map<String, MotionAnalysis> = clips
+        .distinctBy { it.uri }
+        .mapNotNull { clip ->
+            val analysis = loadAnalysis(clip.uri) ?: return@mapNotNull null
+            val info = clip.sourceInfo ?: return@mapNotNull clip.uri to analysis
+            val geometry = AnalysisGeometry.from(info.width, info.height, info.rotationDegrees)
+            if (geometry.aspect?.let { !analysis.matchesAspect(it) } == true) return@mapNotNull null
+            val originalInput = clip.effectiveUri(preferProxy = true) == clip.uri
+            if (originalInput && analysis.rotationDegrees != null &&
+                geometry.rotationDegrees != analysis.rotationDegrees
+            ) {
+                return@mapNotNull null
+            }
+            clip.uri to analysis
+        }.toMap()
+    fun saveAnalysis(uri: String, analysis: MotionAnalysis) = write(
         analysisFile(uri),
-        JSONObject().put(
-            "width",
-            a.width
-        ).put("height", a.height).put("unreliable", a.unreliableFrames)
-            .put(
-                "samples",
-                JSONArray(
-                    a.samples.map {
-                        JSONArray(
-                            listOf(it.timeMs, it.pose.x, it.pose.y, it.pose.angle, it.segment)
-                        )
-                    }
-                )
-            ).toString()
+        MotionAnalysisCache.encode(analysis).toString()
     )
     private fun write(file: AtomicFile, text: String) {
         val stream = file.startWrite()

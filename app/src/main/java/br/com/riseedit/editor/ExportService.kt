@@ -62,8 +62,7 @@ class ExportService : Service() {
                 val store = ProjectStore(applicationContext)
                 val project = withContext(Dispatchers.IO) { store.load(projectId) }
                 val analyses = withContext(Dispatchers.IO) {
-                    (project.clips + project.overlays.map { it.clip }).map { it.uri }.distinct()
-                        .mapNotNull { uri -> store.loadAnalysis(uri)?.let { uri to it } }.toMap()
+                    store.loadAnalyses(project.clips + project.overlays.map { it.clip })
                 }
                 val e = project.export
                 val route = br.com.riseedit.core.ExportOptions.route(e)

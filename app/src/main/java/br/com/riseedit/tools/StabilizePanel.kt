@@ -30,8 +30,10 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import br.com.riseedit.EditorState
 import br.com.riseedit.EditorViewModel
+import br.com.riseedit.MotionAnalysisProgress
 import br.com.riseedit.core.MotionGoal
 import br.com.riseedit.core.Stabilization
 import br.com.riseedit.core.StabilizeMethod
@@ -78,7 +81,8 @@ internal class StabilizeActions(
     val paste: () -> Unit = {},
     val hasClipboard: Boolean = false,
     /** Measured trajectory of the selected clip's source (null = not analyzed yet). */
-    val analysis: MotionAnalysis? = null
+    val analysis: MotionAnalysis? = null,
+    val cancelAnalysis: () -> Unit = {}
 )
 
 @Composable
@@ -93,7 +97,8 @@ internal fun StabilizePanel(vm: EditorViewModel, state: EditorState) {
             vm::copyAttributes,
             vm::pasteAttributes,
             vm.hasClipboard,
-            clip?.let { vm.motionAnalysis(it.uri) }
+            clip?.let { vm.motionAnalysis(it.uri) },
+            cancelAnalysis = { clip?.let { vm.cancelAnalysis(it.id) } }
         )
     )
 }
@@ -110,11 +115,13 @@ internal fun StabilizeContent(
     val enabled = state.busy == null
     val analyzed = clip.uri in state.analyzed
     val s = clip.stabilization
+    val pending = state.motionAnalyses[clip.id]
     var tab by remember { mutableStateOf(initialTab) }
     fun change(next: Stabilization) = vm.settings(next)
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         StabilizeHeader(vm, state, enabled, analyzed, s) { change(it) }
+        pending?.let { AnalysisProgress(it, vm.cancelAnalysis) }
         SegmentedTabs(
             StabilizeTab.entries.toList(),
             tab,
@@ -130,9 +137,11 @@ internal fun StabilizeContent(
         )
         when (tab) {
             StabilizeTab.SMOOTH ->
-                SmoothTab(vm, state, enabled, analyzed, s, presetsOpenInitially) { change(it) }
+                SmoothTab(vm, enabled && pending == null, analyzed, s, presetsOpenInitially) {
+                    change(it)
+                }
             StabilizeTab.WARP -> WarpTab(analyzed, s, infoOpenInitially) { change(it) }
-            StabilizeTab.DIAG -> DiagTab(vm, state, enabled, clip, analyzed)
+            StabilizeTab.DIAG -> DiagTab(vm, state, enabled && pending == null, clip, analyzed)
         }
     }
 }
@@ -191,7 +200,6 @@ private fun StabilizeHeader(
 @Composable
 private fun SmoothTab(
     vm: StabilizeActions,
-    state: EditorState,
     enabled: Boolean,
     analyzed: Boolean,
     s: Stabilization,
@@ -228,17 +236,22 @@ private fun SmoothTab(
                 )
             )
         }
-        BusyLine(state)
     }
 }
 
 @Composable
-private fun BusyLine(state: EditorState) {
-    if (state.busy != null && state.progress > 0f) {
-        Text(
-            "Analisando… ${(state.progress * 100).toInt()}%",
-            style = MaterialTheme.typography.bodySmall
-        )
+private fun AnalysisProgress(progress: MotionAnalysisProgress, cancel: () -> Unit) {
+    val fraction = progress.fraction
+    val label = fraction?.let { "Analisando movimento · ${(it * 100).toInt()}%" }
+        ?: "Na fila de análise"
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = cancel) { Text("Cancelar") }
+        }
+        if (fraction != null) {
+            LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+        }
     }
 }
 
@@ -323,7 +336,6 @@ private fun DiagTab(
             }
         }
         AnalyzeCta(vm, enabled, again = analyzed)
-        BusyLine(state)
         TelemetryReadout(state)
     }
 }

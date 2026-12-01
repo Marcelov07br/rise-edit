@@ -11,18 +11,29 @@ import java.security.MessageDigest
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** On-disk analysis cache keyed by source uri + size + modification time + algorithm version. */
+/** On-disk analysis cache keyed by the original and decoded files and their revisions. */
 class MotionAnalysisCache(private val context: Context) {
     private val root = File(context.filesDir, "motion-cache").apply { mkdirs() }
 
-    fun load(uri: String): MotionAnalysis? = runCatching {
-        val file = file(uri)
+    internal fun load(
+        original: String,
+        input: String,
+        geometry: AnalysisGeometry
+    ): MotionAnalysis? = runCatching {
+        val file = file(original, input)
         if (!file.baseFile.exists()) return null
-        decode(JSONObject(file.openRead().bufferedReader().use { it.readText() }))
+        val analysis = decode(JSONObject(file.openRead().bufferedReader().use { it.readText() }))
+        val rotation = geometry.rotationDegrees
+        val aspect = geometry.aspect
+        analysis.takeIf {
+            it.version == MotionAnalysis.VERSION &&
+                (rotation == null || rotation == it.rotationDegrees) &&
+                (aspect == null || it.matchesAspect(aspect))
+        }
     }.getOrNull()
 
-    fun save(uri: String, analysis: MotionAnalysis) {
-        val file = file(uri)
+    internal fun save(original: String, input: String, analysis: MotionAnalysis) {
+        val file = file(original, input)
         val stream = file.startWrite()
         try {
             stream.write(encode(analysis).toString().toByteArray(Charsets.UTF_8))
@@ -33,7 +44,13 @@ class MotionAnalysisCache(private val context: Context) {
         }
     }
 
-    private fun file(uri: String) = AtomicFile(File(root, "${sha256(key(uri))}.json"))
+    private fun file(original: String, input: String): AtomicFile {
+        val originalKey = key(original)
+        val mediaKey = if (original == input) originalKey else "$originalKey|${key(input)}"
+        return AtomicFile(
+            File(root, "${sha256("motion-grid-${MotionAnalysis.VERSION}|$mediaKey")}.json")
+        )
+    }
 
     private fun key(uri: String): String {
         val parsed = Uri.parse(uri)
@@ -44,7 +61,7 @@ class MotionAnalysisCache(private val context: Context) {
             } else {
                 runCatching { contentStat(parsed) }.getOrDefault(-1L to -1L)
             }
-        return "$VERSION|$uri|$size|$modified"
+        return "$uri|$size|$modified"
     }
 
     private fun contentStat(uri: Uri): Pair<Long, Long> =
@@ -63,18 +80,26 @@ class MotionAnalysisCache(private val context: Context) {
         }
 
     companion object {
-        private const val VERSION = "motion-v3"
-
         fun encode(a: MotionAnalysis): JSONObject = JSONObject().put(
             "width",
             a.width
         ).put("height", a.height).put("unreliable", a.unreliableFrames)
+            .put("version", a.version)
+            .put("sourceAspect", a.sourceAspect)
+            .put("rotationDegrees", a.rotationDegrees)
             .put(
                 "samples",
                 JSONArray(
                     a.samples.map {
                         JSONArray(
-                            listOf(it.timeMs, it.pose.x, it.pose.y, it.pose.angle, it.segment)
+                            listOf(
+                                it.timeMs,
+                                it.pose.x,
+                                it.pose.y,
+                                it.pose.angle,
+                                it.segment,
+                                it.confidence
+                            )
                         )
                     }
                 )
@@ -88,14 +113,20 @@ class MotionAnalysisCache(private val context: Context) {
                     MotionSample(
                         r.getLong(0),
                         Pose(r.getDouble(1), r.getDouble(2), r.getDouble(3)),
-                        r.getInt(4)
+                        r.getInt(4),
+                        r.optDouble(5, 1.0)
                     )
                 }
+            val width = j.getInt("width")
+            val height = j.getInt("height")
             return MotionAnalysis(
-                j.getInt("width"),
-                j.getInt("height"),
+                width,
+                height,
                 samples,
-                j.getInt("unreliable")
+                j.getInt("unreliable"),
+                j.optDouble("sourceAspect", width.toDouble() / height),
+                j.optInt("rotationDegrees", -1).takeIf { it >= 0 },
+                j.optInt("version", 2)
             )
         }
     }

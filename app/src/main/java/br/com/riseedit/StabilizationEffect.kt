@@ -24,10 +24,9 @@ import br.com.riseedit.core.Stabilization
  * per-line rolling-shutter straightening driven by the measured frame-to-frame velocity.
  * Each instance resolves corrections for the input clip and the frame's source time.
  */
-internal class StabilizationEffect private constructor(
-    private val resolve: (Long) -> Frame?
-) : GlEffect {
-    /** One clip in the export/faithful composition: corrections keyed by composition time. */
+internal class StabilizationEffect private constructor(private val resolve: (Long) -> Frame?) :
+    GlEffect {
+    /** One clip in the export composition: corrections keyed by composition time. */
     constructor(
         clip: Clip,
         analysis: MotionAnalysis,
@@ -48,10 +47,9 @@ internal class StabilizationEffect private constructor(
         fun live(resolve: (Long) -> Frame?) = StabilizationEffect(resolve)
     }
 
-    private class Program(
-        private val resolve: (Long) -> Frame?,
-        useHdr: Boolean
-    ) : BaseGlShaderProgram(useHdr, 1) {
+    private class Program(private val resolve: (Long) -> Frame?, useHdr: Boolean) :
+        BaseGlShaderProgram(useHdr, 1) {
+        private var inputAspect = 1f
         private val program = try {
             GlProgram(Shaders.VERTEX, Shaders.FRAGMENT).apply {
                 setBufferAttribute(
@@ -64,13 +62,17 @@ internal class StabilizationEffect private constructor(
             throw VideoFrameProcessingException(error)
         }
 
-        override fun configure(inputWidth: Int, inputHeight: Int) = Size(inputWidth, inputHeight)
+        override fun configure(inputWidth: Int, inputHeight: Int): Size {
+            inputAspect = inputWidth.toFloat() / inputHeight
+            return Size(inputWidth, inputHeight)
+        }
 
         override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
             try {
                 program.use()
                 program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
                 val frame = resolve(presentationTimeUs)
+                    ?.takeIf { it.analysis.matchesAspect(inputAspect.toDouble()) }
                 if (frame == null) {
                     program.setFloatUniform("uZoom", 1f)
                     program.setFloatUniform("uAngle", 0f)
@@ -93,12 +95,12 @@ internal class StabilizationEffect private constructor(
                     )
                     program.setFloatsUniform(
                         "uWarp",
-                        warpUniforms(correction.velocity, analysis, warpAmount)
+                        warpUniforms(correction.velocity, analysis, warpAmount, inputAspect)
                     )
                     program.setFloatUniform("uWarpOn", if (warpAmount > 0.0) 1f else 0f)
                     program.setFloatUniform(
                         "uAspect",
-                        (analysis.width.toDouble() / analysis.height).toFloat()
+                        inputAspect
                     )
                 }
                 program.bindAttributesAndUniforms()
@@ -138,17 +140,21 @@ private fun staticResolver(
 }
 
 /**
- * Velocity (analysis px/sample) → per-line shear uniforms in UV units:
+ * Displacement over the sensor readout → per-line shear in the texture's UV coordinates:
  * x = horizontal shear, y = vertical shear, z = angular skew (small-angle rotation ≈ shear),
  * all already scaled by the rolling-shutter amount. Top edge (captured first) shifts opposite
  * to the bottom edge, straightening the jello/wobble a rigid transform cannot.
  */
-internal fun warpUniforms(velocity: Pose, analysis: MotionAnalysis, amount: Double): FloatArray =
-    floatArrayOf(
-        (velocity.x * amount / analysis.width).toFloat(),
-        (velocity.y * amount / analysis.height).toFloat(),
-        (velocity.angle * amount * analysis.height / (2 * analysis.width)).toFloat()
-    )
+internal fun warpUniforms(
+    velocity: Pose,
+    analysis: MotionAnalysis,
+    amount: Double,
+    inputAspect: Float
+): FloatArray = floatArrayOf(
+    (velocity.x * amount / analysis.width).toFloat(),
+    (velocity.y * amount / analysis.height).toFloat(),
+    (velocity.angle * amount / (2 * inputAspect)).toFloat()
+)
 
 private val IDENTITY_SHIFT = floatArrayOf(0f, 0f)
 private val IDENTITY_WARP = floatArrayOf(0f, 0f, 0f)

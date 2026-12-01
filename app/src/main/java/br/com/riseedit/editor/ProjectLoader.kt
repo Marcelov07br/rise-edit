@@ -19,17 +19,14 @@ internal class ProjectLoader(
         if (document.current.busy != null) return
         document.reset(project)
         operations.start("Abrindo projeto…", media::report) {
-            val analyses = withContext(Dispatchers.IO) {
-                (project.clips + project.overlays.map { it.clip }).map { it.uri }.distinct()
-                    .mapNotNull { uri ->
-                        document.store.loadAnalysis(uri)?.let { uri to it }
-                    }.toMap()
-            }
-            document.analyses.putAll(analyses)
             val prepared = project.copy(
                 clips = project.clips.map { media.prepare(it) },
                 overlays = project.overlays.map { it.copy(clip = media.prepare(it.clip)) }
             )
+            val analyses = withContext(Dispatchers.IO) {
+                document.store.loadAnalyses(prepared.clips + prepared.overlays.map { it.clip })
+            }
+            document.analyses.putAll(analyses)
             val usable = prepared.copy(
                 clips = prepared.clips.map {
                     if (it.stabilization.enabled && !analyses.containsKey(it.uri)) {

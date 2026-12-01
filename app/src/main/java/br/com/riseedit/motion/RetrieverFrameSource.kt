@@ -13,7 +13,8 @@ import org.opencv.imgproc.Imgproc
 internal class RetrieverFrameSource(
     private val context: Context,
     private val uri: Uri,
-    private val durationMs: Long
+    private val durationMs: Long,
+    override val geometry: AnalysisGeometry
 ) : GrayFrameSource {
     override suspend fun read(
         minIntervalMs: Long,
