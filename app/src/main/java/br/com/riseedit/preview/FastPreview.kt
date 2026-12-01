@@ -31,7 +31,9 @@ internal class FastPreview(
     val player: ExoPlayer = createPlayer(context, stages)
     private val replay = PreviewFrameReplay()
     private val sources = DefaultMediaSourceFactory(context)
-    private val audioLayers = FastAudioLayers(context)
+    private val audioLayers = PreviewAudioLayers { ExoPreviewAudioOutput(context) }
+    private var audioScrubbing = false
+    private var audioTimelineSpeed = 1f
     private var timeline = PreviewTimeline(emptyList())
     private var projectId: String? = null
     private var slots = emptyList<PreviewSlot>()
@@ -56,9 +58,14 @@ internal class FastPreview(
     }
 
     fun scrubbing(enabled: Boolean) {
+        if (enabled) {
+            audioScrubbing = true
+            audioLayers.pause()
+        }
         player.setScrubbingModeEnabled(enabled)
         val parameters = if (enabled) SeekParameters.CLOSEST_SYNC else SeekParameters.EXACT
         player.setSeekParameters(parameters)
+        audioScrubbing = enabled
     }
 
     private fun createPlayer(context: Context, stages: Set<PreviewEffectStage>): ExoPlayer {
@@ -100,7 +107,7 @@ internal class FastPreview(
         val projectChanged = projectId != project.id
         timeline = PreviewTimeline(project.clips)
         projectId = project.id
-        audioLayers.update(project)
+        audioLayers.update(project, timeline.durationMs)
         slots = project.clips.map { clip ->
             PreviewSlot(
                 project.id,
@@ -199,11 +206,13 @@ internal class FastPreview(
         atEnd = bounded == timeline.durationMs
         val target = seekPosition(index, bounded)
         if (index != currentIndex || target != player.currentPosition) replay.invalidate()
+        if (!audioScrubbing) audioLayers.seek(bounded)
         player.seekTo(index, target)
     }
 
     fun stop() {
         replay.invalidate()
+        audioLayers.release()
         player.stop()
     }
 
@@ -245,6 +254,7 @@ internal class FastPreview(
         // Curves are sampled at the playback tick; export applies their precise timestamps.
         // ExoPlayer's Sonic caps at 8×; export applies the real value (up to 10×).
         val live = speed.coerceAtMost(PREVIEW_MAX_SPEED)
+        audioTimelineSpeed = live / speed
         val pitch = if (clip.keepPitch) 1f else live
         val params = player.playbackParameters
         if (params.speed != live || params.pitch != pitch) {
@@ -275,7 +285,15 @@ internal class FastPreview(
             (clip.volume * envelope).coerceIn(0f, 1f)
         }
         if (player.volume != volume) player.volume = volume
-        audioLayers.tick(positionMs, player.isPlaying, muted)
+        syncAudio(muted)
+    }
+
+    fun syncAudio(muted: Boolean) {
+        if (changingPlaylist || audioScrubbing || player.playbackState == Player.STATE_IDLE) {
+            audioLayers.pause()
+            return
+        }
+        audioLayers.tick(positionMs, player.isPlaying, muted, audioTimelineSpeed)
     }
 
     private fun replayIfPaused() {

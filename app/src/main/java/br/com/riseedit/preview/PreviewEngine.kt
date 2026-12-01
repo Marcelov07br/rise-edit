@@ -225,7 +225,10 @@ class PreviewEngine(
                     publishPlayhead()
                 },
                 onSurface = ::redraw,
-                onPlaying = ::publishPlayhead,
+                onPlaying = {
+                    guard { preview.syncAudio(muted) }
+                    publishPlayhead()
+                },
                 onTransition = {
                     preview.tick(muted)
                     publishPlayhead()

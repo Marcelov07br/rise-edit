@@ -24,6 +24,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.test.platform.app.InstrumentationRegistry
 import br.com.riseedit.core.*
+import br.com.riseedit.preview.ExoPreviewAudioOutput
+import br.com.riseedit.preview.PreviewAudioLayers
 import br.com.riseedit.preview.PreviewEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -190,6 +192,60 @@ class PreviewEngineTest {
     }
 
     @Test
+    fun lateTrimmedAudioPlaysAndRealignsAfterManualSeek() =
+        withFixture("compatibility/h264_8bit_aac.mp4") { uri ->
+            val late = AudioClip(
+                uri = uri,
+                name = "Late AAC",
+                sourceDurationMs = 1_000,
+                offsetMs = 2_000,
+                startMs = 200,
+                endMs = 900,
+                fadeMs = 0
+            )
+            val early = List(20) { index ->
+                late.copy(id = "early-$index", offsetMs = index * 20L, endMs = 220)
+            }
+            val project = Project(listOf(clip(uri, "Timeline", 0, 3_000)), audio = early + late)
+            val outputs = mutableListOf<ExoPreviewAudioOutput>()
+            val layers = PreviewAudioLayers {
+                ExoPreviewAudioOutput(context).also(outputs::add)
+            }
+            try {
+                val output = onMain {
+                    layers.update(project, project.durationMs)
+                    layers.seek(2_225)
+                    outputs.single()
+                }
+                assertTrue("Trimmed audio never became ready", awaitAudio { output.ready })
+                val started = awaitAudio {
+                    layers.tick(2_225, playing = true, muted = false, timelineSpeed = 1f)
+                    output.running
+                }
+                assertTrue("Late audio never started", started)
+                assertTrue("Late audio never advanced", awaitAudio { output.positionMs > 285 })
+
+                onMain {
+                    layers.seek(2_550)
+                    assertFalse(output.running)
+                    assertEquals(550L, output.positionMs)
+                    assertFalse(output.failed)
+                }
+            } finally {
+                onMain { layers.release() }
+            }
+        }
+
+    private fun awaitAudio(condition: () -> Boolean): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (onMain(condition)) return true
+            SystemClock.sleep(20)
+        }
+        return false
+    }
+
+    @Test
     fun schema3MetadataAndProxyRoundTripAndSchema2DefaultsPreserveSpeedPoints() {
         val info = SourceInfo("video/hevc", 3_840, 2_160, CodecProfileLevel.HEVCProfileMain10,
             CodecProfileLevel.HEVCMainTierLevel51, ColorDepth.TEN, ChromaFormat.YUV420, true, 59.94f,
@@ -234,10 +290,15 @@ class PreviewEngineTest {
     private fun missingClip(name: String, duration: Long): Clip = Clip(
         uri = Uri.fromFile(File(context.cacheDir, "absent-${UUID.randomUUID()}.mp4")).toString(), name = name, sourceDurationMs = duration)
 
-    private fun withFixture(block: (String) -> Unit) {
-        val file = File.createTempFile("preview-720p-", ".mp4", context.cacheDir)
+    private fun withFixture(
+        asset: String = "compatibility/h264_720p_scrub.mp4",
+        block: (String) -> Unit
+    ) {
+        val file = File.createTempFile("preview-asset-", ".mp4", context.cacheDir)
         try {
-            instrumentation.context.assets.open("compatibility/h264_720p_scrub.mp4").use { input -> file.outputStream().use { input.copyTo(it) } }
+            instrumentation.context.assets.open(asset).use { input ->
+                file.outputStream().use { input.copyTo(it) }
+            }
             block(Uri.fromFile(file).toString())
         } finally { file.delete() }
     }

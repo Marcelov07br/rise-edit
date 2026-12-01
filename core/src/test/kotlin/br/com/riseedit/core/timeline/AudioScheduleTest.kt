@@ -45,4 +45,46 @@ class AudioScheduleTest {
         val layer = AudioSchedule.layers(p).single()
         assertNotNull(AudioSchedule.at(layer, p.durationMs, 1500))
     }
+
+    @Test
+    fun previewWindowPrioritizesActiveThenUpcomingAndRecentlyPlayedAudio() {
+        val recent = item("recent", offset = 7_400)
+        val active = item("active", offset = 9_500)
+        val upcoming = item("upcoming", offset = 15_000)
+        val window = AudioSchedule.Window(
+            project(
+                item("expired at window start", offset = 7_000),
+                recent,
+                active,
+                upcoming,
+                item("beyond lookahead", offset = 15_001),
+                item("muted", offset = 10_000).copy(muted = true),
+                item("silent", offset = 10_000).copy(volume = 0f)
+            )
+        )
+
+        assertEquals(
+            listOf(active, upcoming, recent),
+            window.around(10_000).map { it.audio }
+        )
+    }
+
+    @Test
+    fun previewWindowClampsTrimAndFadeToTheProjectEnd() {
+        val audio = music.copy(offsetMs = 19_500, fadeMs = 1_000)
+        val item = AudioSchedule.Window(project(audio)).around(19_750).single()
+
+        assertEquals(500L, item.durationMs)
+        assertEquals(20_000L, item.endMs)
+        assertEquals(AudioSchedule.Cue(2_250L, audio.volume), item.cueAt(19_750))
+        assertNull(item.cueAt(20_000))
+    }
+
+    private fun item(id: String, offset: Long) =
+        music.copy(id = id, offsetMs = offset, endMs = music.startMs + 1_000)
+
+    private fun project(vararg audio: AudioClip) = Project(
+        clips = listOf(Clip(uri = "file:///v.mp4", name = "V", sourceDurationMs = 20_000)),
+        audio = audio.toList()
+    )
 }
